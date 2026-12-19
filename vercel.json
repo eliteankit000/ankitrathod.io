@@ -9,7 +9,7 @@
     "api/admin-portal.js": {
       "includeFiles": "admin/**"
     },
-    "api/product-page.js": {
+    "api/products.js": {
       "includeFiles": "index.html"
     }
   },
@@ -22,11 +22,11 @@
           "key": "product"
         }
       ],
-      "destination": "/api/product-page"
+      "destination": "/api/products?view=html"
     },
     {
       "source": "/products/:slug",
-      "destination": "/api/product-page?product=:slug"
+      "destination": "/api/products?view=html&product=:slug"
     },
     {
       "source": "/admin",
@@ -163,7 +163,7 @@
       ]
     },
     {
-      "source": "/api/((?!products|product-page).*)",
+      "source": "/api/((?!products).*)",
       "headers": [
         {
           "key": "Cache-Control",

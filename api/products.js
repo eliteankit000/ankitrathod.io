@@ -1,10 +1,36 @@
+import path from "node:path";
 import { enforceHttpGuard, handleRouteError, sendJson } from "./_lib/http.js";
+import { createProductPageHandler } from "./_lib/product-page.js";
 import { enforceRateLimit } from "./_lib/ratelimit.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 
-export function createProductsHandler({ getSupabase = getServiceSupabase } = {}) {
+function isHtmlViewRequest(req) {
+  if (req.query?.view !== undefined) {
+    const val = Array.isArray(req.query.view) ? req.query.view[0] : req.query.view;
+    if (String(val || "").trim().toLowerCase() === "html") return true;
+  }
+  try {
+    const u = new URL(req.url || "/", "https://ankitrathodio.us.ci");
+    return (
+      u.searchParams.get("view") === "html" || /^\/products\/[^/]+\/?$/i.test(u.pathname)
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function createProductsHandler({
+  getSupabase = getServiceSupabase,
+  htmlPath = path.join(process.cwd(), "index.html")
+} = {}) {
+  const renderHtmlPage = createProductPageHandler({ getSupabase, htmlPath });
+
   return async function handler(req, res) {
     try {
+      if (isHtmlViewRequest(req)) {
+        return await renderHtmlPage(req, res);
+      }
+
       if (
         !enforceHttpGuard(req, res, {
           methods: ["GET"],

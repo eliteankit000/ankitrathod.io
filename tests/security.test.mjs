@@ -15,7 +15,7 @@ import { createDownloadHandler } from "../api/download.js";
 import { createAdminHandler, inspectUploadedObjectStream } from "../api/admin.js";
 import { createAdminGateHandler } from "../api/admin-gate.js";
 import { createAdminPortalHandler } from "../api/admin-portal.js";
-import { createProductPageHandler } from "../api/product-page.js";
+import { createProductPageHandler } from "../api/_lib/product-page.js";
 import configHandler from "../api/config.js";
 import {
   extractOrderAnalyticsColumns,
@@ -3286,21 +3286,38 @@ test("Direct product page metadata route, Vercel rewrites, admin Copy Link, and 
     assert.equal(res.bodyText.includes("<script>alert(1)</script>"), false);
   }
 
-  // 5. Structural checks across vercel.json, index.html, store.js, admin.js, and og-card.png
+  // 5. Structural checks across vercel.json, Hobby function count (<=12), index.html, store.js, admin.js, and og-card.png
   const root = process.cwd();
+  const topLevelApiFunctions = fs
+    .readdirSync(path.join(root, "api"), { withFileTypes: true })
+    .filter((entry) => entry.isFile() && entry.name.endsWith(".js"));
+  assert.ok(
+    topLevelApiFunctions.length <= 12,
+    `Vercel Hobby plan allows at most 12 serverless functions; found ${topLevelApiFunctions.length}`
+  );
+
   const vercelCfg = JSON.parse(fs.readFileSync(path.join(root, "vercel.json"), "utf8"));
-  assert.equal(vercelCfg.functions?.["api/product-page.js"]?.includeFiles, "index.html");
+  assert.equal(vercelCfg.functions?.["api/products.js"]?.includeFiles, "index.html");
   assert.ok(
     vercelCfg.rewrites.some(
-      (r) => r.source === "/" && r.destination === "/api/product-page" && r.has?.[0]?.key === "product"
+      (r) => r.source === "/" && r.destination === "/api/products?view=html" && r.has?.[0]?.key === "product"
     )
   );
   assert.ok(
     vercelCfg.rewrites.some(
-      (r) => r.source === "/products/:slug" && r.destination === "/api/product-page?product=:slug"
+      (r) => r.source === "/products/:slug" && r.destination === "/api/products?view=html&product=:slug"
     )
   );
-  assert.ok(vercelCfg.headers.some((h) => h.source === "/api/((?!products|product-page).*)"));
+  assert.ok(vercelCfg.headers.some((h) => h.source === "/api/((?!products).*)"));
+
+  // Also confirm /api/products handler delegates view=html cleanly
+  const htmlViaProducts = makeRes();
+  await createProductsHandler({ getSupabase: () => mockDb })(
+    makeReq({ method: "GET", url: "/api/products?view=html&product=low-budget-starter-pack" }),
+    htmlViaProducts
+  );
+  assert.equal(htmlViaProducts.statusCode, 200);
+  assert.ok(htmlViaProducts.bodyText.includes("Low-Budget Starter Pack (₹499) — Ankit Rathod"));
 
   const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
   assert.match(indexHtml, /id="product-modal"/);

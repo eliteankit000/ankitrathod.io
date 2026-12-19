@@ -1,10 +1,10 @@
 import fs from "node:fs";
 import path from "node:path";
-import { escapeHtml } from "./_lib/email.js";
-import { getEnv } from "./_lib/env.js";
-import { applySecurityHeaders, handleRouteError, sendError } from "./_lib/http.js";
-import { enforceRateLimit } from "./_lib/ratelimit.js";
-import { getServiceSupabase } from "./_lib/supabase.js";
+import { escapeHtml } from "./email.js";
+import { getEnv } from "./env.js";
+import { applySecurityHeaders, handleRouteError, sendError } from "./http.js";
+import { enforceRateLimit } from "./ratelimit.js";
+import { getServiceSupabase } from "./supabase.js";
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -193,5 +193,3 @@ export function createProductPageHandler({
     }
   };
 }
-
-export default createProductPageHandler();
