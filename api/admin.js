@@ -1,0 +1,546 @@
+import crypto from "node:crypto";
+import { z } from "zod";
+import { getEnv } from "./_lib/env.js";
+import { sendDownloadEmail } from "./_lib/email.js";
+import { buildExpiryTimestamp, rotateEntitlementToken } from "./_lib/entitlements.js";
+import {
+  enforceHttpGuard,
+  handleRouteError,
+  HttpError,
+  maskEmail,
+  readJsonBody,
+  sendJson
+} from "./_lib/http.js";
+import { enforceRateLimit } from "./_lib/ratelimit.js";
+import { dispatchGa4OrderRefund } from "./_lib/ga4.js";
+import { requireAdminSession } from "./_lib/supabase.js";
+import {
+  detectMagicBytes,
+  formatZodError,
+  uuidSchema,
+  validateUploadMetadata
+} from "./_lib/validation.js";
+
+const STORAGE_UUID_PATH_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|zip)$/;
+
+const prepareUploadSchema = z.object({
+  product_id: uuidSchema,
+  original_name: z.string().trim().min(1).max(255),
+  mime_type: z.string().trim().min(1).max(100),
+  size_bytes: z.number().int().positive()
+});
+
+const finalizeUploadSchema = z.object({
+  product_id: uuidSchema,
+  storage_path: z.string().trim().regex(STORAGE_UUID_PATH_RE, "Invalid storage path."),
+  original_name: z.string().trim().min(1).max(255),
+  mime_type: z.string().trim().min(1).max(100),
+  size_bytes: z.number().int().positive()
+});
+
+const orderActionSchema = z.object({
+  order_id: uuidSchema
+});
+
+const extendEntitlementSchema = z.object({
+  order_id: uuidSchema,
+  extra_days: z.number().int().min(1).max(90).default(7),
+  extra_downloads: z.number().int().min(0).max(20).default(3),
+  unrevoke: z.boolean().optional().default(true)
+});
+
+const deleteProductSchema = z.object({
+  product_id: uuidSchema
+});
+
+function extractAction(req) {
+  if (req.query?.action !== undefined) {
+    return Array.isArray(req.query.action) ? req.query.action[0] : req.query.action;
+  }
+  try {
+    const u = new URL(req.url || "", "http://localhost");
+    return u.searchParams.get("action") || "";
+  } catch {
+    return "";
+  }
+}
+
+function extractQueryParam(req, key) {
+  if (req.query?.[key] !== undefined) {
+    return Array.isArray(req.query[key]) ? req.query[key][0] : req.query[key];
+  }
+  try {
+    const u = new URL(req.url || "", "http://localhost");
+    return u.searchParams.get(key) || "";
+  } catch {
+    return "";
+  }
+}
+
+async function writeAuditLog(supabase, actorId, action, entity, entityId, metadata = {}) {
+  await supabase.from("audit_log").insert({
+    actor: actorId,
+    action,
+    entity,
+    entity_id: String(entityId),
+    metadata
+  });
+}
+
+/**
+ * Streams an object from Storage via signed URL, checks first bytes for %PDF- or PK magic bytes,
+ * verifies exact byte length <= maxBytes, and computes SHA-256 without buffering 100 MB in RAM.
+ */
+export async function inspectUploadedObjectStream(readableStream, expectedKind, maxBytes) {
+  const hash = crypto.createHash("sha256");
+  const headChunks = [];
+  let headLength = 0;
+  let totalBytes = 0;
+
+  for await (const chunk of readableStream) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    totalBytes += buf.length;
+    if (totalBytes > maxBytes) {
+      return { valid: false, error: "Uploaded file exceeds maximum allowed size." };
+    }
+    if (headLength < 16) {
+      const slice = buf.subarray(0, 16 - headLength);
+      headChunks.push(slice);
+      headLength += slice.length;
+    }
+    hash.update(buf);
+  }
+
+  if (totalBytes <= 0) {
+    return { valid: false, error: "Uploaded file is empty." };
+  }
+
+  const head = Buffer.concat(headChunks);
+  const detected = detectMagicBytes(head);
+  if (!detected || detected !== expectedKind) {
+    return {
+      valid: false,
+      error: `File content magic bytes do not match ${expectedKind.toUpperCase()} format.`
+    };
+  }
+
+  return {
+    valid: true,
+    sizeBytes: totalBytes,
+    sha256: hash.digest("hex")
+  };
+}
+
+export function createAdminHandler({
+  authenticateAdmin = requireAdminSession,
+  deliverEmail = sendDownloadEmail,
+  gaDispatchRefund = dispatchGa4OrderRefund,
+  fetchSignedStream = async (signedUrl) => {
+    const resp = await fetch(signedUrl);
+    if (!resp.ok || !resp.body) {
+      throw new HttpError(400, "Could not inspect uploaded file in storage.");
+    }
+    return resp.body;
+  }
+} = {}) {
+  return async function handler(req, res) {
+    try {
+      if (
+        !enforceHttpGuard(req, res, {
+          methods: ["GET", "POST"],
+          requireOriginMatch: true
+        })
+      ) {
+        return;
+      }
+      if (!(await enforceRateLimit(req, res, "admin"))) {
+        return;
+      }
+
+      const env = getEnv();
+      const { supabase, user } = await authenticateAdmin(req, env);
+      const action = String(extractAction(req)).trim();
+
+      if (req.method === "GET") {
+        if (action === "summary") {
+          const [ordersRes, subsRes, logsRes, productsRes] = await Promise.all([
+            supabase
+              .from("orders")
+              .select(
+                "id, product_id, email, razorpay_order_id, razorpay_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
+              )
+              .order("created_at", { ascending: false })
+              .limit(100),
+            supabase.from("subscribers").select("id", { count: "exact", head: true }).is("unsubscribed_at", null),
+            supabase.from("download_logs").select("id", { count: "exact", head: true }),
+            supabase.from("products").select("id, status", { count: "exact" })
+          ]);
+
+          if (ordersRes.error) throw ordersRes.error;
+          const orders = ordersRes.data || [];
+          const paidOrders = orders.filter((o) => o.status === "paid");
+          const paidRevenuePaise = paidOrders.reduce((sum, o) => sum + Number(o.amount_paise || 0), 0);
+
+          return sendJson(res, 200, {
+            stats: {
+              total_paid_orders: paidOrders.length,
+              total_revenue_paise: paidRevenuePaise,
+              active_subscribers: subsRes.count || 0,
+              total_downloads: logsRes.count || 0,
+              published_products: (productsRes.data || []).filter((p) => p.status === "published").length
+            },
+            orders
+          });
+        }
+
+        if (action === "orders") {
+          const q = String(extractQueryParam(req, "q") || "").trim().toLowerCase().slice(0, 120);
+          let query = supabase
+            .from("orders")
+            .select(
+              "id, product_id, email, razorpay_order_id, razorpay_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
+            )
+            .order("created_at", { ascending: false })
+            .limit(100);
+
+          if (q) {
+            const safePattern = q.replace(/[%_,()]/g, "");
+            if (safePattern) {
+              query = query.ilike("email", `%${safePattern}%`);
+            }
+          }
+
+          const { data, error } = await query;
+          if (error) throw error;
+          return sendJson(res, 200, { orders: data || [] });
+        }
+
+        if (action === "subscribers") {
+          const { data, error } = await supabase
+            .from("subscribers")
+            .select("id, email, consented_at, source, unsubscribed_at")
+            .order("consented_at", { ascending: false })
+            .limit(1000);
+          if (error) throw error;
+          return sendJson(res, 200, { subscribers: data || [] });
+        }
+
+        if (action === "audit-log") {
+          const { data, error } = await supabase
+            .from("audit_log")
+            .select("id, actor, action, entity, entity_id, metadata, created_at")
+            .order("created_at", { ascending: false })
+            .limit(100);
+          if (error) throw error;
+          return sendJson(res, 200, { entries: data || [] });
+        }
+
+        throw new HttpError(400, "Unknown admin action.");
+      }
+
+      // POST actions
+      const body = await readJsonBody(req, 16384);
+
+      if (action === "prepare-upload") {
+        const parsed = prepareUploadSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+        const { product_id: productId, original_name: originalName, mime_type: mimeType, size_bytes: sizeBytes } =
+          parsed.data;
+
+        const metaCheck = validateUploadMetadata({
+          filename: originalName,
+          mimeType,
+          sizeBytes,
+          maxBytes: env.maxUploadBytes
+        });
+        if (!metaCheck.valid) {
+          throw new HttpError(400, metaCheck.error);
+        }
+
+        const { data: product, error: prodErr } = await supabase
+          .from("products")
+          .select("id")
+          .eq("id", productId)
+          .maybeSingle();
+        if (prodErr) throw prodErr;
+        if (!product) {
+          throw new HttpError(404, "Product not found.");
+        }
+
+        const storagePath = `${crypto.randomUUID()}${metaCheck.ext}`;
+        const { data: signedUpload, error: uploadErr } = await supabase.storage
+          .from("product-files")
+          .createSignedUploadUrl(storagePath);
+
+        if (uploadErr || !signedUpload) {
+          throw new HttpError(500, "Could not create signed upload URL.");
+        }
+
+        return sendJson(res, 200, {
+          storage_path: storagePath,
+          signed_url: signedUpload.signedUrl,
+          token: signedUpload.token,
+          max_bytes: env.maxUploadBytes
+        });
+      }
+
+      if (action === "finalize-upload") {
+        const parsed = finalizeUploadSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+        const {
+          product_id: productId,
+          storage_path: storagePath,
+          original_name: originalName,
+          mime_type: mimeType,
+          size_bytes: sizeBytes
+        } = parsed.data;
+
+        const metaCheck = validateUploadMetadata({
+          filename: originalName,
+          mimeType,
+          sizeBytes,
+          maxBytes: env.maxUploadBytes
+        });
+        if (!metaCheck.valid) {
+          await supabase.storage.from("product-files").remove([storagePath]).catch(() => {});
+          throw new HttpError(400, metaCheck.error);
+        }
+
+        const { data: signedRead, error: signedErr } = await supabase.storage
+          .from("product-files")
+          .createSignedUrl(storagePath, 60);
+        if (signedErr || !signedRead?.signedUrl) {
+          throw new HttpError(400, "Uploaded file not found in storage.");
+        }
+
+        let inspected;
+        try {
+          const stream = await fetchSignedStream(signedRead.signedUrl);
+          inspected = await inspectUploadedObjectStream(stream, metaCheck.kind, env.maxUploadBytes);
+        } catch (err) {
+          await supabase.storage.from("product-files").remove([storagePath]).catch(() => {});
+          throw err;
+        }
+
+        if (!inspected.valid) {
+          await supabase.storage.from("product-files").remove([storagePath]).catch(() => {});
+          throw new HttpError(400, inspected.error);
+        }
+
+        const { data: existingFile } = await supabase
+          .from("product_files")
+          .select("storage_path")
+          .eq("product_id", productId)
+          .maybeSingle();
+
+        const safeOriginalName = originalName.replace(/[^a-zA-Z0-9._ -]/g, "_").slice(0, 180);
+        const { data: savedFile, error: upsertErr } = await supabase
+          .from("product_files")
+          .upsert(
+            {
+              product_id: productId,
+              storage_path: storagePath,
+              original_name: safeOriginalName,
+              mime_type: mimeType.toLowerCase(),
+              size_bytes: inspected.sizeBytes,
+              sha256: inspected.sha256
+            },
+            { onConflict: "product_id" }
+          )
+          .select("id, product_id, original_name, mime_type, size_bytes, sha256, updated_at")
+          .single();
+
+        if (upsertErr) {
+          await supabase.storage.from("product-files").remove([storagePath]).catch(() => {});
+          throw upsertErr;
+        }
+
+        if (existingFile?.storage_path && existingFile.storage_path !== storagePath) {
+          await supabase.storage.from("product-files").remove([existingFile.storage_path]).catch(() => {});
+        }
+
+        await writeAuditLog(supabase, user.id, "upload_file", "product", productId, {
+          size_bytes: inspected.sizeBytes,
+          mime_type: mimeType.toLowerCase(),
+          sha256: inspected.sha256
+        });
+
+        return sendJson(res, 200, { ok: true, file: savedFile });
+      }
+
+      if (action === "resend-link") {
+        const parsed = orderActionSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+
+        const { data: order, error: ordErr } = await supabase
+          .from("orders")
+          .select("id, email, status, amount_paise, products(name)")
+          .eq("id", parsed.data.order_id)
+          .maybeSingle();
+        if (ordErr) throw ordErr;
+        if (!order || order.status !== "paid") {
+          throw new HttpError(400, "Only paid orders can receive a download link.");
+        }
+
+        const rotated = await rotateEntitlementToken({
+          supabase,
+          orderId: order.id,
+          extendDays: env.downloadExpiryDays,
+          env
+        });
+
+        const baseUrl = env.siteUrl || `https://${req.headers?.host || "localhost"}`;
+        const downloadUrl = `${baseUrl}/api/download?token=${encodeURIComponent(rotated.rawToken)}`;
+        const emailOutcome = await deliverEmail(
+          {
+            to: order.email,
+            productName: order.products?.name || "Digital Playbook",
+            downloadUrl,
+            expiresAt: rotated.expiresAt,
+            maxDownloads: rotated.maxDownloads,
+            isFree: order.amount_paise === 0
+          },
+          env
+        );
+
+        await writeAuditLog(supabase, user.id, "resend_link", "order", order.id, {
+          email_masked: maskEmail(order.email),
+          email_sent: emailOutcome.sent
+        });
+
+        return sendJson(res, 200, {
+          ok: true,
+          email_sent: emailOutcome.sent,
+          expires_at: rotated.expiresAt
+        });
+      }
+
+      if (action === "revoke-entitlement") {
+        const parsed = orderActionSchema.safeParse(body);
+        if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
+
+        const { data, error } = await supabase
+          .from("entitlements")
+          .update({ revoked: true })
+          .eq("order_id", parsed.data.order_id)
+          .select("id")
+          .maybeSingle();
+        if (error) throw error;
+        if (!data) throw new HttpError(404, "Entitlement not found for order.");
+
+        await writeAuditLog(supabase, user.id, "revoke_entitlement", "order", parsed.data.order_id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (action === "extend-entitlement") {
+        const parsed = extendEntitlementSchema.safeParse(body);
+        if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
+
+        const { order_id: orderId, extra_days: extraDays, extra_downloads: extraDownloads, unrevoke } =
+          parsed.data;
+
+        const { data: ent, error: entErr } = await supabase
+          .from("entitlements")
+          .select("id, expires_at, max_downloads")
+          .eq("order_id", orderId)
+          .maybeSingle();
+        if (entErr) throw entErr;
+        if (!ent) throw new HttpError(404, "Entitlement not found for order.");
+
+        const baseTime = Math.max(Date.now(), new Date(ent.expires_at).getTime());
+        const nextExpiry = new Date(baseTime + extraDays * 24 * 60 * 60 * 1000).toISOString();
+        const nextMax = Math.min(100, Number(ent.max_downloads || 5) + extraDownloads);
+
+        const updates = {
+          expires_at: nextExpiry,
+          max_downloads: nextMax
+        };
+        if (unrevoke) updates.revoked = false;
+
+        const { error: updErr } = await supabase
+          .from("entitlements")
+          .update(updates)
+          .eq("id", ent.id);
+        if (updErr) throw updErr;
+
+        await writeAuditLog(supabase, user.id, "extend_entitlement", "order", orderId, {
+          extra_days: extraDays,
+          extra_downloads: extraDownloads
+        });
+        return sendJson(res, 200, { ok: true, expires_at: nextExpiry, max_downloads: nextMax });
+      }
+
+      if (action === "mark-refund") {
+        const parsed = orderActionSchema.safeParse(body);
+        if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
+
+        const { error: updOrderErr } = await supabase
+          .from("orders")
+          .update({ status: "refunded" })
+          .eq("id", parsed.data.order_id);
+        if (updOrderErr) throw updOrderErr;
+
+        await supabase
+          .from("entitlements")
+          .update({ revoked: true })
+          .eq("order_id", parsed.data.order_id);
+
+        await writeAuditLog(supabase, user.id, "mark_refund", "order", parsed.data.order_id);
+        await gaDispatchRefund({
+          supabase,
+          orderId: parsed.data.order_id,
+          env
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+
+      if (action === "delete-product") {
+        const parsed = deleteProductSchema.safeParse(body);
+        if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
+
+        const { count: orderCount, error: countErr } = await supabase
+          .from("orders")
+          .select("id", { count: "exact", head: true })
+          .eq("product_id", parsed.data.product_id);
+        if (countErr) throw countErr;
+        if ((orderCount || 0) > 0) {
+          throw new HttpError(
+            409,
+            "Products with existing orders cannot be deleted. Set status to Draft instead."
+          );
+        }
+
+        const { data: fileRow } = await supabase
+          .from("product_files")
+          .select("storage_path")
+          .eq("product_id", parsed.data.product_id)
+          .maybeSingle();
+
+        if (fileRow?.storage_path) {
+          await supabase.storage.from("product-files").remove([fileRow.storage_path]).catch(() => {});
+        }
+
+        const { error: delErr } = await supabase
+          .from("products")
+          .delete()
+          .eq("id", parsed.data.product_id);
+        if (delErr) throw delErr;
+
+        await writeAuditLog(supabase, user.id, "delete_product", "product", parsed.data.product_id);
+        return sendJson(res, 200, { ok: true });
+      }
+
+      throw new HttpError(400, "Unknown admin action.");
+    } catch (err) {
+      handleRouteError(res, err, "admin");
+    }
+  };
+}
+
+export default createAdminHandler();

@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow, noarchive">
+<title>Store Admin — Ankit Rathod</title>
+<meta name="theme-color" content="#F7F5F0">
+<link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
+<link rel="stylesheet" href="/assets/main.css">
+<link rel="stylesheet" href="/admin/admin.css">
+<script src="/vendor/supabase.js" defer></script>
+<script src="/admin/admin-helpers.js" defer></script>
+<script src="/admin/admin.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header>
+ <div class="wrap bar">
+  <a class="logo" href="/admin">ANKIT RATHOD<small>STORE ADMINISTRATION</small></a>
+  <div class="admin-head-actions">
+   <span id="admin-user-badge" class="sm-note"></span>
+   <a class="btn ghost btn-sm" href="/" target="_blank" rel="noopener">View Store</a>
+   <button id="signout-btn" class="btn ghost btn-sm" type="button" hidden>Sign out</button>
+  </div>
+ </div>
+</header>
+
+<main id="main" class="wrap admin-main">
+ <p id="global-banner" class="status" role="status"></p>
+
+ <!-- View 1: Login -->
+ <section id="view-login" class="admin-card admin-auth-box" aria-labelledby="login-heading">
+  <p class="label">Restricted Access</p>
+  <h1 id="login-heading">Admin Sign In</h1>
+  <p class="lead">Sign in with your administrator email, password, and TOTP authenticator app.</p>
+  <form id="login-form" class="admin-form" novalidate>
+   <div class="field">
+    <label class="label" for="login-email">Admin Email</label>
+    <input id="login-email" name="email" type="email" autocomplete="username" required>
+   </div>
+   <div class="field">
+    <label class="label" for="login-password">Password</label>
+    <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+   </div>
+   <button class="btn" type="submit">Continue to MFA</button>
+  </form>
+  <p id="login-status" class="status" role="status"></p>
+ </section>
+
+ <!-- View 2: MFA Challenge / First-Time Enrollment -->
+ <section id="view-mfa" class="admin-card admin-auth-box" hidden aria-labelledby="mfa-heading">
+  <p class="label">Two-Factor Verification</p>
+  <h1 id="mfa-heading">Verify Authenticator Code</h1>
+  <div id="mfa-enroll-box" hidden class="mfa-enroll-box">
+   <p>First-time setup: scan this QR code with your authenticator app (Google Authenticator, 1Password, or Authy), then enter the 6-digit code below.</p>
+   <img id="mfa-qr-img" class="mfa-qr" alt="TOTP enrollment QR code">
+   <p class="sm-note">Manual key: <code id="mfa-secret-code"></code></p>
+  </div>
+  <form id="mfa-form" class="admin-form" novalidate>
+   <div class="field">
+    <label class="label" for="mfa-code">6-Digit TOTP Code</label>
+    <input id="mfa-code" name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456" required>
+   </div>
+   <div class="modal-actions">
+    <button class="btn" type="submit">Verify &amp; Enter</button>
+    <button id="mfa-cancel-btn" class="btn ghost" type="button">Sign out</button>
+   </div>
+  </form>
+  <p id="mfa-status" class="status" role="status"></p>
+ </section>
+
+ <!-- View 3: Authenticated Admin Console -->
+ <section id="view-console" hidden>
+  <div class="admin-tabs" role="tablist" aria-label="Admin sections">
+   <button class="tab-btn active" type="button" role="tab" aria-selected="true" data-tab="dashboard">Dashboard</button>
+   <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="products">Products</button>
+   <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="orders">Orders</button>
+   <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="subscribers">Subscribers</button>
+   <button class="tab-btn" type="button" role="tab" aria-selected="false" data-tab="audit">Audit Log</button>
+  </div>
+
+  <!-- Tab: Dashboard -->
+  <div id="tab-dashboard" class="tab-panel">
+   <div class="stat-grid" id="stats-grid">
+    <div class="stat-card"><p class="label">Paid Orders</p><p class="stat-val" id="stat-orders">—</p></div>
+    <div class="stat-card"><p class="label">Total Revenue</p><p class="stat-val" id="stat-revenue">—</p></div>
+    <div class="stat-card"><p class="label">Published Packs</p><p class="stat-val" id="stat-published">—</p></div>
+    <div class="stat-card"><p class="label">Subscribers</p><p class="stat-val" id="stat-subs">—</p></div>
+    <div class="stat-card"><p class="label">File Downloads</p><p class="stat-val" id="stat-downloads">—</p></div>
+   </div>
+   <div class="admin-card">
+    <div class="section-bar">
+     <h2>Recent Orders</h2>
+     <button id="refresh-dashboard-btn" class="btn ghost btn-sm" type="button">Refresh</button>
+    </div>
+    <div class="table-wrap">
+     <table>
+      <thead><tr><th>Date</th><th>Buyer Email</th><th>Product</th><th>Amount</th><th>Status</th><th>Downloads</th></tr></thead>
+      <tbody id="dashboard-orders-body"></tbody>
+     </table>
+    </div>
+   </div>
+  </div>
+
+  <!-- Tab: Products -->
+  <div id="tab-products" class="tab-panel" hidden>
+   <div class="products-layout">
+    <div class="admin-card">
+     <div class="section-bar">
+      <h2 id="product-form-heading">Create Product</h2>
+      <button id="reset-product-form-btn" class="btn ghost btn-sm" type="button">New Product</button>
+     </div>
+     <form id="product-form" class="admin-form" novalidate>
+      <input type="hidden" name="id" id="prod-id">
+      <div class="field-grid">
+       <div class="field">
+        <label class="label" for="prod-name">Product Name</label>
+        <input id="prod-name" name="name" type="text" maxlength="140" placeholder="Low-Budget Starter Pack" required>
+       </div>
+       <div class="field">
+        <label class="label" for="prod-slug">URL Slug</label>
+        <input id="prod-slug" name="slug" type="text" maxlength="120" pattern="[a-z0-9]+(?:-[a-z0-9]+)*" placeholder="low-budget-starter-pack" required>
+       </div>
+      </div>
+      <div class="field-grid">
+       <div class="field">
+        <label class="label" for="prod-category">Category</label>
+        <input id="prod-category" name="category" type="text" maxlength="80" placeholder="Low-budget businesses" required>
+       </div>
+       <div class="field">
+        <label class="label" for="prod-label">Cover Top Label</label>
+        <input id="prod-label" name="label_text" type="text" maxlength="40" value="Business pack" required>
+       </div>
+      </div>
+      <div class="field">
+       <label class="label" for="prod-desc">Description</label>
+       <textarea id="prod-desc" name="description" rows="3" maxlength="1000" required></textarea>
+      </div>
+      <div class="field-grid">
+       <div class="field">
+        <label class="label" for="prod-price">Price (INR ₹, 0 = Free)</label>
+        <input id="prod-price" name="price_inr" type="number" min="0" max="1000000" step="1" value="499" required>
+       </div>
+       <div class="field">
+        <label class="label" for="prod-sort">Sort Order</label>
+        <input id="prod-sort" name="sort_order" type="number" min="0" max="10000" step="1" value="10" required>
+       </div>
+      </div>
+      <div class="field-grid">
+       <div class="field">
+        <label class="label" for="prod-color-hex">Cover Color (Hex)</label>
+        <div class="color-row">
+         <input id="prod-color-picker" type="color" value="#233F7A" aria-label="Pick cover color">
+         <input id="prod-color-hex" name="color" type="text" value="#233F7A" pattern="^#[0-9A-Fa-f]{6}$" maxlength="7" required>
+        </div>
+        <div id="color-swatches" class="swatches" aria-label="Preset cover colors"></div>
+       </div>
+       <div class="field">
+        <label class="label" for="prod-text-mode">Cover Text Contrast</label>
+        <select id="prod-text-mode" name="text_mode">
+         <option value="auto">Auto (WCAG Contrast)</option>
+         <option value="#F7F5F0">Light (#F7F5F0)</option>
+         <option value="#171717">Dark (#171717)</option>
+         <option value="custom">Custom Hex</option>
+        </select>
+        <input id="prod-text-hex" name="text_color" type="text" value="#F7F5F0" pattern="^#[0-9A-Fa-f]{6}$" maxlength="7" required>
+        <p id="contrast-badge" class="sm-note"></p>
+       </div>
+      </div>
+      <div class="field-grid">
+       <div class="field">
+        <label class="label" for="prod-status">Publish Status</label>
+        <select id="prod-status" name="status">
+         <option value="draft">Draft (hidden)</option>
+         <option value="published">Published (live)</option>
+        </select>
+       </div>
+       <div class="field">
+        <label class="label" for="prod-file">Digital File (.pdf or .zip, max <span id="max-upload-label">100</span> MB)</label>
+        <input id="prod-file" name="file" type="file" accept=".pdf,.zip,application/pdf,application/zip,application/x-zip-compressed">
+        <p id="current-file-info" class="sm-note"></p>
+       </div>
+      </div>
+      <div class="modal-actions">
+       <button id="save-product-btn" class="btn" type="submit">Save Product</button>
+      </div>
+      <p id="product-form-status" class="status" role="status"></p>
+     </form>
+    </div>
+
+    <!-- Live Storefront Card Preview -->
+    <div class="admin-card preview-pane">
+     <p class="label">Live Book-Cover Preview</p>
+     <article class="card preview-card">
+      <div class="plinth">
+       <div class="book" id="preview-book" aria-hidden="true">
+        <div>
+         <span id="preview-cover-label">Business pack</span>
+         <strong id="preview-cover-title">Low-Budget Starter</strong>
+         <u></u>
+         <span>Ankit Rathod</span>
+        </div>
+       </div>
+      </div>
+      <div class="body">
+       <p class="label" id="preview-category">Low-budget businesses</p>
+       <h3 id="preview-name">Low-Budget Starter Pack</h3>
+       <p id="preview-desc">Practical business opportunities you can validate and launch with limited starting capital.</p>
+       <div class="buy">
+        <p class="price" id="preview-price">₹499</p>
+        <span class="btn">Buy now</span>
+       </div>
+      </div>
+     </article>
+    </div>
+   </div>
+
+   <div class="admin-card mt-24">
+    <div class="section-bar">
+     <h2>Catalog Products</h2>
+     <button id="refresh-products-btn" class="btn ghost btn-sm" type="button">Refresh</button>
+    </div>
+    <div class="table-wrap">
+     <table>
+      <thead><tr><th>Order</th><th>Title &amp; Category</th><th>Price</th><th>File</th><th>Status</th><th>Actions</th></tr></thead>
+      <tbody id="products-table-body"></tbody>
+     </table>
+    </div>
+   </div>
+  </div>
+
+  <!-- Tab: Orders -->
+  <div id="tab-orders" class="tab-panel" hidden>
+   <div class="admin-card">
+    <div class="section-bar">
+     <h2>Orders &amp; Entitlements</h2>
+     <form id="order-search-form" class="inline-search" novalidate>
+      <input id="order-search-input" type="search" placeholder="Search by buyer email…" aria-label="Search orders by email">
+      <button class="btn ghost btn-sm" type="submit">Search</button>
+     </form>
+    </div>
+    <p id="orders-status" class="status" role="status"></p>
+    <div class="table-wrap">
+     <table>
+      <thead><tr><th>Date</th><th>Email</th><th>Product</th><th>Amount</th><th>Status</th><th>Entitlement</th><th>Actions</th></tr></thead>
+      <tbody id="orders-table-body"></tbody>
+     </table>
+    </div>
+   </div>
+  </div>
+
+  <!-- Tab: Subscribers -->
+  <div id="tab-subscribers" class="tab-panel" hidden>
+   <div class="admin-card">
+    <div class="section-bar">
+     <h2>Newsletter Subscribers</h2>
+     <div class="modal-actions">
+      <button id="refresh-subs-btn" class="btn ghost btn-sm" type="button">Refresh</button>
+      <button id="export-csv-btn" class="btn btn-sm" type="button">Export CSV</button>
+     </div>
+    </div>
+    <div class="table-wrap">
+     <table>
+      <thead><tr><th>Email</th><th>Source</th><th>Consented At</th><th>Status</th></tr></thead>
+      <tbody id="subs-table-body"></tbody>
+     </table>
+    </div>
+   </div>
+  </div>
+
+  <!-- Tab: Audit Log -->
+  <div id="tab-audit" class="tab-panel" hidden>
+   <div class="admin-card">
+    <div class="section-bar">
+     <h2>Admin Audit Log</h2>
+     <button id="refresh-audit-btn" class="btn ghost btn-sm" type="button">Refresh</button>
+    </div>
+    <div class="table-wrap">
+     <table>
+      <thead><tr><th>Time</th><th>Action</th><th>Entity</th><th>Target ID</th><th>Details</th></tr></thead>
+      <tbody id="audit-table-body"></tbody>
+     </table>
+    </div>
+   </div>
+  </div>
+ </section>
+</main>
+</body>
+</html>

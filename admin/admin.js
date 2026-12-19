@@ -1,0 +1,589 @@
+/* Store Admin Console — Supabase Auth (TOTP MFA aal2), RLS CRUD, and server-verified uploads */
+(function () {
+  const {
+    HEX_RE,
+    SLUG_RE,
+    $,
+    $$,
+    el,
+    setStatus,
+    formatInr,
+    formatBytes,
+    slugify,
+    updateLivePreview,
+    initSwatches,
+    resetProductForm,
+    populateProductForm,
+    validateFileClientSide,
+    loadDashboard,
+    loadOrders,
+    loadSubscribers,
+    exportSubscribersCsv,
+    loadAuditLog
+  } = window.AdminHelpers;
+
+  let supabaseClient = null;
+  let config = { supabaseUrl: "", supabaseAnonKey: "", maxUploadMb: 100 };
+  let currentSession = null;
+  let currentProducts = [];
+  let currentSubscribers = [];
+  let pendingEnrollFactorId = null;
+  let inactivityTimer = null;
+  const SESSION_IDLE_MS = 60 * 60 * 1000;
+
+  async function apiAdmin(method, action, body, queryParams = {}) {
+    if (!currentSession?.access_token) {
+      throw new Error("Session expired. Please sign in again.");
+    }
+    const qs = new URLSearchParams({ action, ...queryParams });
+    const opts = {
+      method,
+      headers: {
+        Authorization: `Bearer ${currentSession.access_token}`,
+        Accept: "application/json"
+      }
+    };
+    if (body !== undefined) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(`/api/admin?${qs.toString()}`, opts);
+    const data = await res.json().catch(() => ({}));
+    if (res.status === 401) {
+      const msg = data.error || "Your admin session timed out. Please sign in again.";
+      await handleSignOut(msg);
+      const err = new Error(msg);
+      err.handled = true;
+      throw err;
+    }
+    if (!res.ok) {
+      throw new Error(data.error || "Admin request failed.");
+    }
+    return data;
+  }
+
+  function resetIdleTimer() {
+    if (inactivityTimer) clearTimeout(inactivityTimer);
+    if (!currentSession) return;
+    inactivityTimer = setTimeout(() => {
+      handleSignOut("Signed out after 60 minutes of inactivity.");
+    }, SESSION_IDLE_MS);
+  }
+
+  function showView(viewId) {
+    $("#view-login").hidden = viewId !== "login";
+    $("#view-mfa").hidden = viewId !== "mfa";
+    $("#view-console").hidden = viewId !== "console";
+    $("#signout-btn").hidden = viewId === "login";
+    window.scrollTo({ top: 0, behavior: "auto" });
+  }
+
+  async function handleSignOut(message = "") {
+    if (inactivityTimer) clearTimeout(inactivityTimer);
+    currentSession = null;
+    pendingEnrollFactorId = null;
+    $("#admin-user-badge").textContent = "";
+    try {
+      await supabaseClient?.auth.signOut();
+    } catch {
+      // ignore signout error
+    }
+    showView("login");
+    setStatus("#global-banner", message, Boolean(message));
+  }
+
+  async function evaluateAuthState() {
+    const { data: sessionRes } = await supabaseClient.auth.getSession();
+    const session = sessionRes?.session;
+    if (!session) {
+      currentSession = null;
+      showView("login");
+      return;
+    }
+    currentSession = session;
+    $("#admin-user-badge").textContent = session.user?.email || "";
+
+    const { data: aalData, error: aalErr } =
+      await supabaseClient.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (aalErr) {
+      await handleSignOut("Unable to verify MFA status.");
+      return;
+    }
+
+    if (aalData.currentLevel !== "aal2") {
+      await prepareMfaScreen();
+      showView("mfa");
+      $("#mfa-code")?.focus();
+      return;
+    }
+
+    try {
+      await loadDashboard(apiAdmin);
+      await loadProducts();
+      showView("console");
+      resetIdleTimer();
+      setStatus("#global-banner", "", false);
+    } catch (err) {
+      if (err?.handled) return;
+      const msg =
+        err?.message === "Access denied."
+          ? "Access denied: this user is not in public.admins yet. Run the SQL step to insert your user into public.admins, then sign in again."
+          : err?.message || "Access denied.";
+      await handleSignOut(msg);
+    }
+  }
+
+  async function prepareMfaScreen() {
+    setStatus("#mfa-status", "", false);
+    $("#mfa-enroll-box").hidden = true;
+    $("#mfa-code").value = "";
+    pendingEnrollFactorId = null;
+
+    const { data: factorsData, error } = await supabaseClient.auth.mfa.listFactors();
+    if (error) {
+      setStatus("#mfa-status", "Could not load authenticator factors.", true);
+      return;
+    }
+
+    const verifiedTotp = (factorsData?.totp || []).find((f) => f.status === "verified");
+    if (verifiedTotp) {
+      $("#mfa-heading").textContent = "Enter Authenticator Code";
+      pendingEnrollFactorId = verifiedTotp.id;
+      return;
+    }
+
+    // Remove any unverified stale factors before enrolling
+    for (const stale of factorsData?.all || []) {
+      if (stale.status !== "verified") {
+        await supabaseClient.auth.mfa.unenroll({ factorId: stale.id }).catch(() => {});
+      }
+    }
+
+    let { data: enrolled, error: enrollErr } = await supabaseClient.auth.mfa.enroll({
+      factorType: "totp",
+      friendlyName: "Ankit Store Admin"
+    });
+    if (enrollErr && /already exists|friendly name/i.test(enrollErr.message || "")) {
+      ({ data: enrolled, error: enrollErr } = await supabaseClient.auth.mfa.enroll({
+        factorType: "totp",
+        friendlyName: `Ankit Store Admin ${Date.now().toString(36).slice(-4)}`
+      }));
+    }
+    if (enrollErr || !enrolled) {
+      setStatus("#mfa-status", enrollErr?.message || "MFA enrollment failed.", true);
+      return;
+    }
+
+    pendingEnrollFactorId = enrolled.id;
+    $("#mfa-heading").textContent = "Set Up Authenticator (Required)";
+    const rawQr = enrolled.totp.qr_code || "";
+    $("#mfa-qr-img").src = rawQr.startsWith("data:")
+      ? rawQr
+      : `data:image/svg+xml;utf-8,${encodeURIComponent(rawQr)}`;
+    $("#mfa-secret-code").textContent = enrolled.totp.secret;
+    $("#mfa-enroll-box").hidden = false;
+  }
+
+  async function handleLoginSubmit(e) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const email = form.elements.email.value.trim();
+    const password = form.elements.password.value;
+    if (!email || !password) {
+      setStatus("#login-status", "Enter both email and password.", true);
+      return;
+    }
+    setStatus("#login-status", "Signing in…", false);
+    const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
+    if (error) {
+      let msg = "Invalid credentials or account disabled.";
+      if (error.code === "email_not_confirmed" || /not confirmed/i.test(error.message || "")) {
+        msg = "Email address is not confirmed. In Supabase Authentication -> Users, confirm the admin user first.";
+      } else if (error.status === 429 || error.code === "over_request_rate_limit") {
+        msg = "Too many login attempts. Please wait a minute and try again.";
+      }
+      setStatus("#login-status", msg, true);
+      return;
+    }
+    form.reset();
+    setStatus("#login-status", "", false);
+    await evaluateAuthState();
+  }
+
+  async function handleMfaSubmit(e) {
+    e.preventDefault();
+    const code = $("#mfa-code").value.trim();
+    if (!/^[0-9]{6}$/.test(code) || !pendingEnrollFactorId) {
+      setStatus("#mfa-status", "Enter a valid 6-digit code from your authenticator app.", true);
+      return;
+    }
+    setStatus("#mfa-status", "Verifying code…", false);
+    const { error } = await supabaseClient.auth.mfa.challengeAndVerify({
+      factorId: pendingEnrollFactorId,
+      code
+    });
+    if (error) {
+      setStatus("#mfa-status", "Incorrect or expired TOTP code.", true);
+      return;
+    }
+    const { data: sessionData } = await supabaseClient.auth.getSession();
+    currentSession = sessionData?.session || null;
+    await evaluateAuthState();
+  }
+
+  async function writeClientAudit(action, entity, entityId, metadata = {}) {
+    await supabaseClient.from("audit_log").insert({
+      actor: currentSession.user.id,
+      action,
+      entity,
+      entity_id: String(entityId),
+      metadata
+    });
+  }
+
+  async function handleSaveProduct(e) {
+    e.preventDefault();
+    const id = $("#prod-id").value.trim();
+    const name = $("#prod-name").value.trim();
+    const slug = $("#prod-slug").value.trim();
+    const category = $("#prod-category").value.trim();
+    const labelText = $("#prod-label").value.trim();
+    const description = $("#prod-desc").value.trim();
+    const priceInr = Number($("#prod-price").value);
+    const sortOrder = Number.parseInt($("#prod-sort").value || "0", 10);
+    const color = $("#prod-color-hex").value.trim().toUpperCase();
+    const textColor = $("#prod-text-hex").value.trim().toUpperCase();
+    const status = $("#prod-status").value;
+    const file = $("#prod-file").files[0] || null;
+
+    if (!name || !category || !description || !labelText) {
+      setStatus("#product-form-status", "All product fields are required.", true);
+      return;
+    }
+    if (!SLUG_RE.test(slug)) {
+      setStatus("#product-form-status", "Slug must use lowercase letters, numbers, and hyphens only.", true);
+      return;
+    }
+    if (!HEX_RE.test(color) || !HEX_RE.test(textColor)) {
+      setStatus("#product-form-status", "Colors must be valid 6-digit hex values like #233F7A.", true);
+      return;
+    }
+    if (!Number.isFinite(priceInr) || priceInr < 0) {
+      setStatus("#product-form-status", "Price must be 0 or greater.", true);
+      return;
+    }
+
+    const saveBtn = $("#save-product-btn");
+    saveBtn.disabled = true;
+
+    try {
+      let validatedMime = null;
+      if (file) {
+        setStatus("#product-form-status", "Validating file signature…", false);
+        validatedMime = await validateFileClientSide(file, config.maxUploadMb || 100);
+      }
+
+      const existing = id ? currentProducts.find((p) => p.id === id) : null;
+      const existingFile = existing
+        ? Array.isArray(existing.product_files)
+          ? existing.product_files[0]
+          : existing.product_files
+        : null;
+
+      if (status === "published" && !file && !existingFile) {
+        throw new Error("Upload a PDF or ZIP file before publishing this product.");
+      }
+
+      setStatus("#product-form-status", "Saving product metadata…", false);
+      const record = {
+        name,
+        slug,
+        category,
+        label_text: labelText,
+        description,
+        price_paise: Math.round(priceInr * 100),
+        currency: "INR",
+        color,
+        text_color: textColor,
+        status,
+        sort_order: Number.isFinite(sortOrder) ? sortOrder : 0
+      };
+
+      let productId = id;
+      if (id) {
+        const { error } = await supabaseClient.from("products").update(record).eq("id", id);
+        if (error) throw error;
+        await writeClientAudit("update_product", "product", id, { slug, status });
+      } else {
+        const { data: inserted, error } = await supabaseClient
+          .from("products")
+          .insert(record)
+          .select("id")
+          .single();
+        if (error) throw error;
+        productId = inserted.id;
+        await writeClientAudit("create_product", "product", productId, { slug, status });
+      }
+
+      if (file) {
+        setStatus("#product-form-status", "Preparing secure upload…", false);
+        const prep = await apiAdmin("POST", "prepare-upload", {
+          product_id: productId,
+          original_name: file.name,
+          mime_type: validatedMime,
+          size_bytes: file.size
+        });
+
+        setStatus("#product-form-status", "Uploading encrypted private file…", false);
+        const { error: uploadErr } = await supabaseClient.storage
+          .from("product-files")
+          .uploadToSignedUrl(prep.storage_path, prep.token, file, {
+            contentType: validatedMime,
+            upsert: false
+          });
+        if (uploadErr) throw uploadErr;
+
+        setStatus("#product-form-status", "Verifying file magic bytes on server…", false);
+        await apiAdmin("POST", "finalize-upload", {
+          product_id: productId,
+          storage_path: prep.storage_path,
+          original_name: file.name,
+          mime_type: validatedMime,
+          size_bytes: file.size
+        });
+      }
+
+      await loadProducts();
+      resetProductForm(currentProducts.length);
+      setStatus("#product-form-status", "Product saved successfully.", false);
+    } catch (err) {
+      setStatus("#product-form-status", err.message || "Failed to save product.", true);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  }
+
+  async function loadProducts() {
+    const { data, error } = await supabaseClient
+      .from("products")
+      .select(
+        "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, product_files(id, original_name, size_bytes)"
+      )
+      .order("sort_order", { ascending: true })
+      .order("created_at", { ascending: true });
+
+    if (error) throw error;
+    currentProducts = data || [];
+    const tbody = $("#products-table-body");
+    tbody.textContent = "";
+
+    currentProducts.forEach((p, idx) => {
+      const fileRow = Array.isArray(p.product_files) ? p.product_files[0] : p.product_files;
+      const tr = el("tr");
+
+      const orderTd = el("td");
+      const orderGroup = el("div", "action-group");
+      const upBtn = el("button", "btn ghost btn-sm", "↑");
+      upBtn.type = "button";
+      upBtn.disabled = idx === 0;
+      upBtn.setAttribute("aria-label", `Move ${p.name} up`);
+      upBtn.addEventListener("click", () => swapOrder(idx, idx - 1));
+      const downBtn = el("button", "btn ghost btn-sm", "↓");
+      downBtn.type = "button";
+      downBtn.disabled = idx === currentProducts.length - 1;
+      downBtn.setAttribute("aria-label", `Move ${p.name} down`);
+      downBtn.addEventListener("click", () => swapOrder(idx, idx + 1));
+      orderGroup.append(el("span", "", String(p.sort_order)), upBtn, downBtn);
+      orderTd.append(orderGroup);
+
+      const titleTd = el("td");
+      titleTd.append(el("strong", "", p.name), el("div", "sm-note", p.category));
+
+      const fileTd = el("td", "", fileRow ? `${fileRow.original_name} (${formatBytes(fileRow.size_bytes)})` : "None");
+
+      const statusTd = el("td");
+      const badge = el("span", `badge ${p.status === "published" ? "ok" : ""}`, p.status);
+      statusTd.append(badge);
+
+      const actTd = el("td");
+      const actGroup = el("div", "action-group");
+      const editBtn = el("button", "btn ghost btn-sm", "Edit");
+      editBtn.type = "button";
+      editBtn.addEventListener("click", () => populateProductForm(p));
+
+      const toggleBtn = el(
+        "button",
+        "btn ghost btn-sm",
+        p.status === "published" ? "Unpublish" : "Publish"
+      );
+      toggleBtn.type = "button";
+      toggleBtn.addEventListener("click", () => toggleProductStatus(p, Boolean(fileRow)));
+
+      const delBtn = el("button", "btn ghost btn-sm", "Delete");
+      delBtn.type = "button";
+      delBtn.addEventListener("click", () => deleteProduct(p));
+
+      actGroup.append(editBtn, toggleBtn, delBtn);
+      actTd.append(actGroup);
+
+      tr.append(orderTd, titleTd, el("td", "", formatInr(p.price_paise)), fileTd, statusTd, actTd);
+      tbody.append(tr);
+    });
+  }
+
+  async function swapOrder(idxA, idxB) {
+    const a = currentProducts[idxA];
+    const b = currentProducts[idxB];
+    if (!a || !b) return;
+    const orderA = a.sort_order === b.sort_order ? idxA : a.sort_order;
+    const orderB = a.sort_order === b.sort_order ? idxB : b.sort_order;
+
+    await supabaseClient.from("products").update({ sort_order: orderB }).eq("id", a.id);
+    await supabaseClient.from("products").update({ sort_order: orderA }).eq("id", b.id);
+    await writeClientAudit("reorder_products", "product", a.id, { swapped_with: b.id });
+    await loadProducts();
+  }
+
+  async function toggleProductStatus(prod, hasFile) {
+    const nextStatus = prod.status === "published" ? "draft" : "published";
+    if (nextStatus === "published" && !hasFile) {
+      setStatus("#global-banner", `Upload a PDF or ZIP before publishing "${prod.name}".`, true);
+      return;
+    }
+    const { error } = await supabaseClient
+      .from("products")
+      .update({ status: nextStatus })
+      .eq("id", prod.id);
+    if (error) {
+      setStatus("#global-banner", error.message, true);
+      return;
+    }
+    await writeClientAudit("toggle_publish", "product", prod.id, { status: nextStatus });
+    await loadProducts();
+  }
+
+  async function deleteProduct(prod) {
+    if (!window.confirm(`Delete "${prod.name}" permanently? Products with orders cannot be deleted.`)) {
+      return;
+    }
+    try {
+      await apiAdmin("POST", "delete-product", { product_id: prod.id });
+      await loadProducts();
+      setStatus("#global-banner", `Deleted "${prod.name}".`, false);
+    } catch (err) {
+      setStatus("#global-banner", err.message, true);
+    }
+  }
+
+  function switchTab(tabName) {
+    $$(".tab-btn").forEach((btn) => {
+      const active = btn.dataset.tab === tabName;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", String(active));
+    });
+    $$(".tab-panel").forEach((panel) => {
+      panel.hidden = panel.id !== `tab-${tabName}`;
+    });
+
+    if (tabName === "dashboard") loadDashboard(apiAdmin).catch(() => {});
+    if (tabName === "products") loadProducts().catch(() => {});
+    if (tabName === "orders") loadOrders(apiAdmin, $("#order-search-input").value.trim()).catch(() => {});
+    if (tabName === "subscribers") {
+      loadSubscribers(apiAdmin)
+        .then((rows) => {
+          currentSubscribers = rows;
+        })
+        .catch(() => {});
+    }
+    if (tabName === "audit") loadAuditLog(apiAdmin).catch(() => {});
+  }
+
+  async function init() {
+    try {
+      const res = await fetch("/api/config", { headers: { Accept: "application/json" } });
+      if (!res.ok) throw new Error("Failed to load runtime config.");
+      config = await res.json();
+      $("#max-upload-label").textContent = String(config.maxUploadMb || 100);
+
+      if (!config.supabaseUrl || !config.supabaseAnonKey) {
+        setStatus(
+          "#global-banner",
+          "Supabase configuration is incomplete. Check SUPABASE_URL and SUPABASE_ANON_KEY.",
+          true
+        );
+        return;
+      }
+
+      supabaseClient = window.supabase.createClient(config.supabaseUrl, config.supabaseAnonKey, {
+        auth: {
+          persistSession: true,
+          autoRefreshToken: true,
+          detectSessionInUrl: false
+        }
+      });
+
+      initSwatches();
+      updateLivePreview();
+
+      $("#login-form").addEventListener("submit", handleLoginSubmit);
+      $("#mfa-form").addEventListener("submit", handleMfaSubmit);
+      $("#mfa-cancel-btn").addEventListener("click", () => handleSignOut());
+      $("#signout-btn").addEventListener("click", () => handleSignOut("Signed out."));
+
+      $$(".tab-btn").forEach((btn) =>
+        btn.addEventListener("click", () => switchTab(btn.dataset.tab))
+      );
+
+      $("#refresh-dashboard-btn").addEventListener("click", () => loadDashboard(apiAdmin));
+      $("#refresh-products-btn").addEventListener("click", () => loadProducts());
+      $("#refresh-subs-btn").addEventListener("click", () =>
+        loadSubscribers(apiAdmin).then((rows) => {
+          currentSubscribers = rows;
+        })
+      );
+      $("#refresh-audit-btn").addEventListener("click", () => loadAuditLog(apiAdmin));
+      $("#export-csv-btn").addEventListener("click", () => exportSubscribersCsv(currentSubscribers));
+
+      $("#order-search-form").addEventListener("submit", (e) => {
+        e.preventDefault();
+        loadOrders(apiAdmin, $("#order-search-input").value.trim());
+      });
+
+      $("#prod-name").addEventListener("input", () => {
+        if (!$("#prod-id").value) {
+          $("#prod-slug").value = slugify($("#prod-name").value);
+        }
+        updateLivePreview();
+      });
+      ["#prod-category", "#prod-label", "#prod-desc", "#prod-price"].forEach((sel) => {
+        $(sel).addEventListener("input", updateLivePreview);
+      });
+      $("#prod-color-picker").addEventListener("input", (e) => {
+        $("#prod-color-hex").value = e.target.value.toUpperCase();
+        updateLivePreview();
+      });
+      $("#prod-color-hex").addEventListener("input", (e) => {
+        const v = e.target.value.trim();
+        if (HEX_RE.test(v)) $("#prod-color-picker").value = v;
+        updateLivePreview();
+      });
+      $("#prod-text-mode").addEventListener("change", updateLivePreview);
+      $("#prod-text-hex").addEventListener("input", updateLivePreview);
+
+      $("#reset-product-form-btn").addEventListener("click", () =>
+        resetProductForm(currentProducts.length)
+      );
+      $("#product-form").addEventListener("submit", handleSaveProduct);
+
+      ["click", "keydown"].forEach((ev) =>
+        document.addEventListener(ev, resetIdleTimer, { passive: true })
+      );
+
+      await evaluateAuthState();
+    } catch (err) {
+      setStatus("#global-banner", err.message || "Admin initialization error.", true);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", init);
+})();

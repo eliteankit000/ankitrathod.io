@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="630" viewBox="0 0 1200 630">
+  <rect width="1200" height="630" fill="#F7F5F0"/>
+  <rect x="48" y="48" width="1104" height="534" fill="none" stroke="#E6E1D8" stroke-width="2"/>
+  <text x="96" y="130" font-family="Inter,sans-serif" font-size="18" font-weight="600" letter-spacing="4" fill="#6C6860">INDEPENDENT BUSINESS PLAYBOOKS</text>
+  <text x="96" y="260" font-family="Georgia,serif" font-size="68" font-weight="500" fill="#171717">Business ideas</text>
+  <text x="96" y="340" font-family="Georgia,serif" font-size="68" font-weight="500" fill="#171717">worth building.</text>
+  <line x1="96" y1="395" x2="216" y2="395" stroke="#B99A6B" stroke-width="3"/>
+  <text x="96" y="455" font-family="Inter,sans-serif" font-size="24" fill="#6C6860">Practical opportunities, setup blueprints, and first-customer action plans.</text>
+  <text x="96" y="535" font-family="Georgia,serif" font-size="22" font-weight="600" letter-spacing="3" fill="#171717">ANKIT RATHOD</text>
+</svg>

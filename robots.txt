@@ -1,0 +1,8 @@
+# Note: robots.txt is a crawler hint only and NOT a security control.
+User-agent: *
+Allow: /
+Disallow: /admin
+Disallow: /admin/
+Disallow: /api/
+Disallow: /success
+Disallow: /download
