@@ -31,7 +31,7 @@ This document summarizes the threat model, implemented defense-in-depth controls
 2. **Rolling Third-Party Scripts (SRI Limitation):** `https://sdk.cashfree.com/js/v3/cashfree.js` and `https://challenges.cloudflare.com/turnstile/v0/api.js` are unversioned vendor scripts updated in-place by Cashfree and Cloudflare. Adding static `integrity="..."` hashes to unversioned URLs would break checkout/Turnstile on vendor updates. Instead, `supabase-js` is self-hosted locally and third-party scripts are constrained by strict `script-src` host allowlists and HTTPS.
 3. **Cold-Start Rate Limiting Without Redis:** If `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` are unset, rate limiting falls back to an in-memory per-instance window that resets across serverless cold starts. Configure Upstash Redis in production.
 4. **Admin Endpoint & Credential Security:** Compromising the admin's email/password *and* TOTP authenticator device grants admin privileges. Use a strong unique password manager entry, keep TOTP backup codes offline, and enable login alerts on your email account.
-5. **Cashfree Merchant Account & Email Deliverability:** If `RESEND_API_KEY` or DNS SPF/DKIM records are misconfigured, emails may fail or land in spam; buyers still receive immediate confirmation links on `/success` when checkout completes in the browser.
+5. **Cashfree Merchant Account & Email Deliverability:** If `SMTP_USER` / `SMTP_PASS` or Gmail SMTP settings are misconfigured, emails may fail; buyers still receive immediate confirmation links on `/success` when checkout completes in the browser.
 
 ---
 
@@ -42,7 +42,7 @@ Rotate keys immediately in **Vercel Environment Variables** and redeploy wheneve
 1. **`CASHFREE_APP_ID` & `CASHFREE_SECRET_KEY`:** Generate a new API key pair in Cashfree Dashboard, update `CASHFREE_APP_ID` and `CASHFREE_SECRET_KEY` in Vercel (note `CASHFREE_SECRET_KEY` also verifies webhooks), redeploy, then deactivate the old key in Cashfree.
 2. **`SUPABASE_SERVICE_ROLE_KEY`:** Rotate the service-role / secret key in Supabase Dashboard → Project Settings → API, update Vercel env var, and redeploy.
 3. **`IP_HASH_SECRET`:** Generate a new `openssl rand -hex 32` value and update Vercel env var (note: historic IP hashes in `download_logs` will no longer correlate with future IPs, which is privacy-safe).
-4. **`RESEND_API_KEY` / `UPSTASH_REDIS_REST_TOKEN`:** Create new token, update Vercel env var, redeploy, revoke old token.
+4. **`SMTP_PASS` / `UPSTASH_REDIS_REST_TOKEN`:** Create new Google App Password / token, update Vercel env var, redeploy, revoke old credential.
 5. **Compromised Admin Session:** Remove the user from `public.admins` immediately (`delete from public.admins where user_id = '...';`), ban/delete the user in Supabase Auth, and invalidate sessions.
 
 ---

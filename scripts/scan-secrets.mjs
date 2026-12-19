@@ -13,14 +13,14 @@ const FORBIDDEN_SECRET_LITERALS = [
   "TURNSTILE_SECRET_KEY",
   "GA_API_SECRET",
   "UPSTASH_REDIS_REST_TOKEN",
-  "RESEND_API_KEY",
+  "SMTP_USER",
+  "SMTP_PASS",
   "IP_HASH_SECRET"
 ];
 
 const FORBIDDEN_KEY_PATTERNS = [
   /cfsk_ma_prod_[A-Za-z0-9_-]{10,}/,
   /cfsk_ma_test_[A-Za-z0-9_-]{10,}/,
-  /re_[A-Za-z0-9_]{16,}/,
   /whsec_[A-Za-z0-9]{12,}/,
   /"role"\s*:\s*"service_role"/,
   /sbp_[A-Za-z0-9]{20,}/

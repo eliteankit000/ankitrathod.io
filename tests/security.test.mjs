@@ -42,6 +42,15 @@ import { hashToken } from "../api/_lib/entitlements.js";
 import { verifyTurnstileToken } from "../api/_lib/turnstile.js";
 import { requireAdminSession } from "../api/_lib/supabase.js";
 import { hexColorSchema, validateUploadMetadata, detectMagicBytes } from "../api/_lib/validation.js";
+import {
+  __resetTransporterCacheForTests,
+  escapeHtml,
+  sendAdminGateOtpEmail,
+  sendDownloadEmail,
+  sendEmail,
+  validateGmailSmtpConfig,
+  verifySmtpTransport
+} from "../api/_lib/email.js";
 
 // Setup clean test environment variables (synthetic test-only values)
 function resetTestEnv() {
@@ -59,6 +68,13 @@ function resetTestEnv() {
   process.env.SITE_URL = "https://store.example.com";
   process.env.ALLOWED_ORIGINS = "https://store.example.com";
   process.env.EMAIL_PROVIDER = "none";
+  delete process.env.EMAIL_FROM;
+  delete process.env.SMTP_HOST;
+  delete process.env.SMTP_PORT;
+  delete process.env.SMTP_SECURE;
+  delete process.env.SMTP_USER;
+  delete process.env.SMTP_PASS;
+  __resetTransporterCacheForTests();
   process.env.DOWNLOAD_EXPIRY_DAYS = "7";
   process.env.DOWNLOAD_MAX_COUNT = "5";
   process.env.MAX_UPLOAD_MB = "100";
@@ -2491,4 +2507,387 @@ test("Security hardening: IP spoofing defense, safe SITE_URL, Turnstile host bin
     missingPhoneRes
   );
   assert.equal(missingPhoneRes.statusCode, 400);
+});
+
+function setValidGmailSmtpEnv() {
+  process.env.EMAIL_PROVIDER = "gmail";
+  process.env.EMAIL_FROM = "Ankit Rathod Store <owner.sender@gmail.com>";
+  process.env.SMTP_HOST = "smtp.gmail.com";
+  process.env.SMTP_PORT = "465";
+  process.env.SMTP_SECURE = "true";
+  process.env.SMTP_USER = "owner.sender@gmail.com";
+  process.env.SMTP_PASS = "synthetic-app-password-only";
+}
+
+test("Gmail SMTP configuration validation rejects incomplete/unsafe settings and supports gmail + none", () => {
+  resetTestEnv();
+
+  // Disabled mode ("none") reports disabled cleanly
+  const disabled = validateGmailSmtpConfig(getEnv());
+  assert.equal(disabled.ok, false);
+  assert.equal(disabled.disabled, true);
+  assert.equal(disabled.provider, "none");
+
+  // Unsupported provider fails closed
+  process.env.EMAIL_PROVIDER = "resend";
+  const unsupported = validateGmailSmtpConfig(getEnv());
+  assert.equal(unsupported.ok, false);
+  assert.equal(unsupported.disabled, false);
+  assert.equal(unsupported.provider, "resend");
+
+  // Missing Gmail SMTP variables list all missing keys
+  process.env.EMAIL_PROVIDER = "gmail";
+  const missingRes = validateGmailSmtpConfig(getEnv());
+  assert.equal(missingRes.ok, false);
+  for (const key of ["EMAIL_FROM", "SMTP_HOST", "SMTP_PORT", "SMTP_SECURE", "SMTP_USER", "SMTP_PASS"]) {
+    assert.ok(missingRes.missing.includes(key), `Expected missing list to include ${key}`);
+  }
+
+  // Non-numeric SMTP_PORT suffix fails validation
+  setValidGmailSmtpEnv();
+  process.env.SMTP_PORT = "465abc";
+  const badPort = validateGmailSmtpConfig(getEnv());
+  assert.equal(badPort.ok, false);
+  assert.ok(badPort.missing.includes("SMTP_PORT"));
+
+  // smtp.gmail.com on port 465 requires SMTP_SECURE=true
+  setValidGmailSmtpEnv();
+  process.env.SMTP_SECURE = "false";
+  const insecurePort465 = validateGmailSmtpConfig(getEnv());
+  assert.equal(insecurePort465.ok, false);
+  assert.ok(insecurePort465.missing.includes("SMTP_SECURE"));
+
+  // Valid configuration passes
+  setValidGmailSmtpEnv();
+  const env = getEnv();
+  const valid = validateGmailSmtpConfig(env);
+  assert.equal(valid.ok, true);
+  assert.equal(valid.provider, "gmail");
+  assert.equal(valid.config.host, "smtp.gmail.com");
+  assert.equal(valid.config.port, 465);
+  assert.equal(valid.config.secure, true);
+  assert.equal(valid.config.user, "owner.sender@gmail.com");
+  assert.equal(valid.config.from, "Ankit Rathod Store <owner.sender@gmail.com>");
+});
+
+test("Gmail SMTP transporter verifies, reuses cache, escapes HTML, and handles errors without leaking secrets", async () => {
+  resetTestEnv();
+  setValidGmailSmtpEnv();
+  const env = getEnv();
+
+  let createdCount = 0;
+  let capturedTransportConfig = null;
+  const sentMails = [];
+  let shouldFailSend = false;
+  let shouldFailVerify = false;
+
+  const createMockTransport = (cfg) => {
+    createdCount += 1;
+    capturedTransportConfig = cfg;
+    return {
+      async verify() {
+        if (shouldFailVerify) {
+          const err = new Error("535-5.7.8 Authentication failed for synthetic-app-password-only");
+          err.code = "EAUTH";
+          throw err;
+        }
+        return true;
+      },
+      async sendMail(mail) {
+        if (shouldFailSend) {
+          const err = new Error("SMTP timeout using synthetic-app-password-only");
+          err.code = "ETIMEDOUT";
+          throw err;
+        }
+        sentMails.push(mail);
+        return { messageId: `<msg-${sentMails.length}@gmail.com>` };
+      }
+    };
+  };
+
+  // 1. Verify SMTP transport cleanly
+  const verifyOk = await verifySmtpTransport(env, { createTransport: createMockTransport });
+  assert.equal(verifyOk.ok, true);
+  assert.equal(verifyOk.provider, "gmail");
+  assert.equal(verifyOk.host, "smtp.gmail.com");
+  assert.equal(verifyOk.port, 465);
+  assert.equal(verifyOk.secure, true);
+  assert.equal(capturedTransportConfig.auth.user, "owner.sender@gmail.com");
+  assert.equal(capturedTransportConfig.auth.pass, "synthetic-app-password-only");
+
+  // 2. Send paid download email with XSS title escaping + text fallback + transporter reuse
+  const paidOutcome = await sendDownloadEmail(
+    {
+      to: "buyer@example.com",
+      productName: '<script>alert("xss")</script> Ops Playbook',
+      downloadUrl: "https://store.example.com/api/download?token=abc&sig=1",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+      maxDownloads: 5,
+      isFree: false
+    },
+    env,
+    { createTransport: createMockTransport }
+  );
+  assert.equal(paidOutcome.sent, true);
+  assert.equal(paidOutcome.provider, "gmail");
+  assert.equal(paidOutcome.messageId, "<msg-1@gmail.com>");
+  assert.equal(createdCount, 1, "Transporter should be cached and reused for identical config");
+
+  const paidMail = sentMails[0];
+  assert.equal(paidMail.from, "Ankit Rathod Store <owner.sender@gmail.com>");
+  assert.equal(paidMail.to, "buyer@example.com");
+  assert.match(paidMail.subject, /^Your purchase is ready:/);
+  assert.ok(paidMail.html.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
+  assert.ok(!paidMail.html.includes("<script>"));
+  assert.ok(paidMail.text.includes("https://store.example.com/api/download?token=abc&sig=1"));
+  assert.ok(paidMail.text.includes("up to 5 downloads"));
+
+  // 3. Send free download email & admin OTP email & custom replyTo/attachments
+  const freeOutcome = await sendDownloadEmail(
+    {
+      to: "freebie@example.com",
+      productName: "Starter Guide",
+      downloadUrl: "https://store.example.com/api/download?token=free1",
+      expiresAt: "2030-01-01T00:00:00.000Z",
+      maxDownloads: 5,
+      isFree: true
+    },
+    env,
+    { createTransport: createMockTransport }
+  );
+  assert.equal(freeOutcome.sent, true);
+  assert.equal(sentMails[1].subject, "Your free guide: Starter Guide");
+
+  const otpOutcome = await sendAdminGateOtpEmail(
+    { to: "owner@example.com", code: "482910", expiresMinutes: 5 },
+    env,
+    { createTransport: createMockTransport }
+  );
+  assert.equal(otpOutcome.sent, true);
+  assert.equal(sentMails[2].subject, "Admin access verification code");
+  assert.ok(sentMails[2].html.includes("482910"));
+  assert.ok(sentMails[2].text.includes("482910"));
+
+  const customOutcome = await sendEmail(
+    {
+      to: "support@example.com",
+      subject: "Receipt",
+      html: "<p>Hi</p>",
+      text: "Hi",
+      replyTo: "Ankit <reply@example.com>",
+      attachments: [{ filename: "note.txt", content: "hello" }]
+    },
+    env,
+    { createTransport: createMockTransport }
+  );
+  assert.equal(customOutcome.sent, true);
+  assert.equal(sentMails[3].replyTo, "reply@example.com");
+  assert.equal(sentMails[3].attachments.length, 1);
+
+  // 4. Reject header injection cleanly
+  const injected = await sendEmail(
+    {
+      to: "buyer@example.com",
+      subject: "Hello\r\nBcc: attacker@evil.test",
+      text: "Body"
+    },
+    env,
+    { createTransport: createMockTransport }
+  );
+  assert.equal(injected.sent, false);
+  assert.equal(injected.error, "Invalid email subject.");
+
+  // 5. Errors never return true or expose SMTP_PASS / SMTP_USER in logs or output
+  const capturedLogs = [];
+  const origErr = console.error;
+  console.error = (...args) => capturedLogs.push(args.join(" "));
+  try {
+    shouldFailVerify = true;
+    const verifyFail = await verifySmtpTransport(env, { createTransport: createMockTransport });
+    assert.equal(verifyFail.ok, false);
+    assert.equal(verifyFail.error, "Gmail SMTP connection verification failed.");
+
+    shouldFailSend = true;
+    const sendFail = await sendEmail(
+      { to: "secret.recipient@example.com", subject: "Test", text: "Hello" },
+      env,
+      { createTransport: createMockTransport }
+    );
+    assert.equal(sendFail.sent, false);
+    assert.equal(sendFail.error, "Email delivery failed.");
+  } finally {
+    console.error = origErr;
+  }
+
+  const combinedLogs = capturedLogs.join("\n");
+  assert.ok(!combinedLogs.includes("synthetic-app-password-only"), "SMTP_PASS must never be logged");
+  assert.ok(!combinedLogs.includes("secret.recipient@example.com"), "Full recipient email must be masked in logs");
+  assert.equal(escapeHtml(`<&>"'`), "&lt;&amp;&gt;&quot;&#39;");
+});
+
+test("Email-dependent API routes (claim-free, verify-payment, webhook, admin resend-link, admin-gate OTP) deliver via Gmail SMTP", async () => {
+  resetTestEnv();
+  setValidGmailSmtpEnv();
+  const mockDb = createMockSupabase();
+  const sentMails = [];
+  const createMockTransport = () => ({
+    async sendMail(mail) {
+      sentMails.push(mail);
+      return { messageId: `<route-msg-${sentMails.length}@gmail.com>` };
+    }
+  });
+  const deliverViaMockSmtp = (params, env) =>
+    sendDownloadEmail(params, env, { createTransport: createMockTransport });
+  const sendOtpViaMockSmtp = (params, env) =>
+    sendAdminGateOtpEmail(params, env, { createTransport: createMockTransport });
+
+  // 1. Free product claim sends Gmail SMTP email
+  const claimFree = createClaimFreeHandler({
+    getSupabase: () => mockDb,
+    verifyTurnstile: async () => ({ ok: true }),
+    deliverEmail: deliverViaMockSmtp
+  });
+  const freeRes = makeRes();
+  await claimFree(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        product_id: "11111111-1111-4111-8111-111111111111",
+        email: "free.buyer@example.com",
+        turnstile_token: "valid-token"
+      }
+    }),
+    freeRes
+  );
+  assert.equal(freeRes.statusCode, 201);
+  assert.equal(freeRes.json().email_sent, true);
+  assert.equal(sentMails.length, 1);
+  assert.equal(sentMails[0].to, "free.buyer@example.com");
+  assert.match(sentMails[0].subject, /^Your free guide:/);
+
+  // 2. Paid verify-payment sends Gmail SMTP email after Cashfree verification
+  mockDb.db.orders.push({
+    id: "77777777-7777-4777-8777-777777777777",
+    product_id: "22222222-2222-4222-8222-222222222222",
+    email: "paid.buyer@example.com",
+    cashfree_order_id: "cf_smtp_paid_1",
+    amount_paise: 49900,
+    currency: "INR",
+    status: "created"
+  });
+  const verifyHandler = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    cashfreeFetchOrder: async () => ({
+      order_id: "cf_smtp_paid_1",
+      order_status: "PAID",
+      order_amount: 499,
+      order_currency: "INR"
+    }),
+    cashfreeFetchPayments: async () => [
+      { cf_payment_id: "cf_pay_smtp_1", payment_status: "SUCCESS", payment_amount: 499, payment_currency: "INR" }
+    ],
+    deliverEmail: deliverViaMockSmtp,
+    gaDispatchPurchase: async () => ({ sent: false })
+  });
+  const verifyRes = makeRes();
+  await verifyHandler(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: "cf_smtp_paid_1" }
+    }),
+    verifyRes
+  );
+  assert.equal(verifyRes.statusCode, 200);
+  assert.equal(verifyRes.json().email_sent, true);
+  assert.equal(sentMails.length, 2);
+  assert.equal(sentMails[1].to, "paid.buyer@example.com");
+  assert.match(sentMails[1].subject, /^Your purchase is ready:/);
+
+  // 3. Cashfree webhook PAYMENT_SUCCESS_WEBHOOK sends Gmail SMTP email
+  mockDb.db.orders.push({
+    id: "88888888-8888-4888-8888-888888888888",
+    product_id: "22222222-2222-4222-8222-222222222222",
+    email: "webhook.buyer@example.com",
+    cashfree_order_id: "cf_smtp_wh_1",
+    amount_paise: 49900,
+    currency: "INR",
+    status: "created"
+  });
+  const whPayload = JSON.stringify({
+    type: "PAYMENT_SUCCESS_WEBHOOK",
+    data: {
+      order: { order_id: "cf_smtp_wh_1", order_amount: 499, order_currency: "INR" },
+      payment: { cf_payment_id: "cf_pay_wh_1", payment_status: "SUCCESS", payment_amount: 499, payment_currency: "INR" }
+    }
+  });
+  const whTs = String(Math.floor(Date.now() / 1000));
+  const whSig = crypto.createHmac("sha256", process.env.CASHFREE_SECRET_KEY).update(`${whTs}${whPayload}`).digest("base64");
+  const webhookHandler = createWebhookHandler({
+    getSupabase: () => mockDb,
+    deliverEmail: deliverViaMockSmtp,
+    gaDispatchPurchase: async () => ({ sent: false })
+  });
+  const whRes = makeRes();
+  await webhookHandler(
+    makeReq({
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-webhook-timestamp": whTs,
+        "x-webhook-signature": whSig
+      },
+      rawBody: Buffer.from(whPayload, "utf8")
+    }),
+    whRes
+  );
+  assert.equal(whRes.statusCode, 200);
+  assert.equal(sentMails.length, 3);
+  assert.equal(sentMails[2].to, "webhook.buyer@example.com");
+
+  // 4. Admin resend-link sends Gmail SMTP email
+  const adminHandler = createAdminHandler({
+    verifyGate: () => ({ ok: true, method: "otp", email: "owner@example.com" }),
+    authenticateAdmin: async () => ({
+      supabase: mockDb,
+      user: { id: "admin-1", email: "owner@example.com" }
+    }),
+    deliverEmail: deliverViaMockSmtp
+  });
+  const resendRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=resend-link",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { order_id: "77777777-7777-4777-8777-777777777777" }
+    }),
+    resendRes
+  );
+  assert.equal(resendRes.statusCode, 200);
+  assert.equal(resendRes.json().email_sent, true);
+  assert.equal(sentMails.length, 4);
+  assert.equal(sentMails[3].to, "paid.buyer@example.com");
+
+  // 5. Admin-gate request-otp sends Gmail SMTP OTP email
+  const gateHandler = createAdminGateHandler({
+    getSupabase: () => mockDb,
+    sendOtpEmail: sendOtpViaMockSmtp
+  });
+  const otpRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=request-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "owner@example.com" }
+    }),
+    otpRes
+  );
+  assert.equal(otpRes.statusCode, 200);
+  assert.equal(sentMails.length, 5);
+  assert.equal(sentMails[4].to, "owner@example.com");
+  assert.equal(sentMails[4].subject, "Admin access verification code");
+  assert.ok(otpRes.getHeader("set-cookie"), "Challenge cookie should be set after OTP SMTP send");
 });

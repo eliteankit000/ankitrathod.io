@@ -1,7 +1,13 @@
+import crypto from "node:crypto";
+import nodemailer from "nodemailer";
 import { getEnv } from "./env.js";
 import { maskEmail } from "./http.js";
 
-function escapeHtml(value) {
+const EMAIL_ADDR_RE = /^[^@\s<>]+@[^@\s<>]+\.[^@\s<>]+$/;
+const SMTP_HOST_RE = /^[A-Za-z0-9.-]+$/;
+const transporterCache = new Map();
+
+export function escapeHtml(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
@@ -10,26 +16,257 @@ function escapeHtml(value) {
     .replace(/'/g, "&#39;");
 }
 
-export async function sendDownloadEmail(
-  { to, productName, downloadUrl, expiresAt, maxDownloads, isFree = false },
-  env = getEnv()
-) {
-  if (env.emailProvider !== "resend" || !env.resendApiKey || !env.emailFrom) {
-    console.info(
-      `[email] Provider unconfigured (${env.emailProvider}); skipped delivery email to ${maskEmail(to)} for "${productName}".`
-    );
-    return { sent: false, provider: "none" };
+function hasHeaderInjection(value) {
+  return /[\r\n\0]/.test(String(value ?? ""));
+}
+
+function extractEmailAddress(rawValue) {
+  const raw = String(rawValue || "").trim();
+  if (!raw || hasHeaderInjection(raw) || raw.length > 320) return null;
+  const angleMatch = raw.match(/<([^<>]+)>$/);
+  const candidate = (angleMatch ? angleMatch[1] : raw).trim().toLowerCase();
+  if (!EMAIL_ADDR_RE.test(candidate) || candidate.length > 254) return null;
+  return candidate;
+}
+
+export function validateGmailSmtpConfig(env = getEnv()) {
+  const provider = String(env.emailProvider || "none").trim().toLowerCase();
+  if (!provider || provider === "none") {
+    return {
+      ok: false,
+      disabled: true,
+      provider: "none",
+      error: "Email delivery is disabled (EMAIL_PROVIDER=none)."
+    };
   }
 
+  if (provider !== "gmail") {
+    return {
+      ok: false,
+      disabled: false,
+      provider,
+      error: `Unsupported EMAIL_PROVIDER "${provider}". Expected "gmail" or "none".`
+    };
+  }
+
+  const missing = [];
+  const fromRaw = String(env.emailFrom || "").trim();
+  const fromAddress = extractEmailAddress(fromRaw);
+  if (!fromRaw || !fromAddress) missing.push("EMAIL_FROM");
+
+  const host = String(env.smtpHost || "").trim();
+  if (!host || !SMTP_HOST_RE.test(host) || hasHeaderInjection(host)) missing.push("SMTP_HOST");
+
+  const portRaw = String(env.smtpPortRaw || "").trim();
+  const portNum = portRaw ? (/^\d+$/.test(portRaw) ? Number(portRaw) : NaN) : Number(env.smtpPort || 0);
+  if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) missing.push("SMTP_PORT");
+
+  const secureRaw = String(env.smtpSecureRaw || (env.smtpSecure === true ? "true" : "")).trim().toLowerCase();
+  if (secureRaw !== "true" && secureRaw !== "false") missing.push("SMTP_SECURE");
+  const secure = secureRaw === "true";
+
+  const userRaw = String(env.smtpUser || "").trim();
+  const userAddress = extractEmailAddress(userRaw);
+  if (!userRaw || !userAddress || userRaw.includes("<")) missing.push("SMTP_USER");
+
+  const pass = String(env.smtpPass || "").trim();
+  if (!pass) missing.push("SMTP_PASS");
+
+  if (missing.length > 0) {
+    return {
+      ok: false,
+      disabled: false,
+      provider: "gmail",
+      missing,
+      error: `Missing or invalid Gmail SMTP configuration: ${missing.join(", ")}`
+    };
+  }
+
+  if (host.toLowerCase() === "smtp.gmail.com" && portNum === 465 && !secure) {
+    return {
+      ok: false,
+      disabled: false,
+      provider: "gmail",
+      missing: ["SMTP_SECURE"],
+      error: "SMTP_SECURE must be \"true\" when using smtp.gmail.com on port 465."
+    };
+  }
+
+  if (fromAddress.toLowerCase() !== userAddress.toLowerCase()) {
+    console.warn(
+      `[email] EMAIL_FROM (${maskEmail(fromAddress)}) differs from SMTP_USER (${maskEmail(userAddress)}); ensure it is configured as a Gmail Send-Mail-As alias.`
+    );
+  }
+
+  return {
+    ok: true,
+    disabled: false,
+    provider: "gmail",
+    config: {
+      from: fromRaw,
+      fromAddress,
+      host,
+      port: portNum,
+      secure,
+      user: userAddress,
+      pass
+    }
+  };
+}
+
+function getOrCreateTransporter(cfg, createTransportFn = nodemailer.createTransport) {
+  const key = crypto
+    .createHash("sha256")
+    .update([cfg.host, cfg.port, cfg.secure, cfg.user, cfg.pass].join("\0"), "utf8")
+    .digest("hex");
+
+  if (transporterCache.has(key)) {
+    return transporterCache.get(key);
+  }
+
+  if (transporterCache.size >= 4) {
+    const oldestKey = transporterCache.keys().next().value;
+    transporterCache.delete(oldestKey);
+  }
+
+  const transporter = createTransportFn({
+    host: cfg.host,
+    port: cfg.port,
+    secure: cfg.secure,
+    auth: {
+      user: cfg.user,
+      pass: cfg.pass
+    },
+    connectionTimeout: 8000,
+    greetingTimeout: 8000,
+    socketTimeout: 10000
+  });
+
+  transporterCache.set(key, transporter);
+  return transporter;
+}
+
+export function __resetTransporterCacheForTests() {
+  transporterCache.clear();
+}
+
+export async function verifySmtpTransport(
+  env = getEnv(),
+  { createTransport = nodemailer.createTransport } = {}
+) {
+  const validation = validateGmailSmtpConfig(env);
+  if (!validation.ok) {
+    return {
+      ok: false,
+      provider: validation.provider,
+      error: validation.error
+    };
+  }
+
+  try {
+    const transporter = getOrCreateTransporter(validation.config, createTransport);
+    await transporter.verify();
+    return {
+      ok: true,
+      provider: "gmail",
+      host: validation.config.host,
+      port: validation.config.port,
+      secure: validation.config.secure
+    };
+  } catch (err) {
+    console.error("[email] Gmail SMTP verification failed:", err?.code || err?.name || "Error");
+    return {
+      ok: false,
+      provider: "gmail",
+      error: "Gmail SMTP connection verification failed."
+    };
+  }
+}
+
+export async function sendEmail(
+  { to, subject, html, text, replyTo = undefined, attachments = undefined },
+  env = getEnv(),
+  { createTransport = nodemailer.createTransport } = {}
+) {
+  const cleanTo = extractEmailAddress(to);
+  if (!cleanTo) {
+    return { sent: false, provider: env?.emailProvider || "none", error: "Invalid recipient email." };
+  }
+
+  const cleanSubject = String(subject || "").trim();
+  if (!cleanSubject || hasHeaderInjection(cleanSubject) || cleanSubject.length > 200) {
+    return { sent: false, provider: env?.emailProvider || "none", error: "Invalid email subject." };
+  }
+
+  const cleanText = typeof text === "string" ? text : "";
+  const cleanHtml = typeof html === "string" ? html : "";
+  if (!cleanText.trim() && !cleanHtml.trim()) {
+    return { sent: false, provider: env?.emailProvider || "none", error: "Email body cannot be empty." };
+  }
+
+  let cleanReplyTo;
+  if (replyTo !== undefined && replyTo !== null && String(replyTo).trim() !== "") {
+    cleanReplyTo = extractEmailAddress(replyTo);
+    if (!cleanReplyTo) {
+      return { sent: false, provider: env?.emailProvider || "none", error: "Invalid reply-to email." };
+    }
+  }
+
+  const validation = validateGmailSmtpConfig(env);
+  if (!validation.ok) {
+    if (validation.disabled) {
+      console.info(`[email] Provider disabled (none); skipped email to ${maskEmail(cleanTo)}.`);
+      return { sent: false, provider: "none" };
+    }
+    console.error(`[email] ${validation.error}`);
+    return { sent: false, provider: validation.provider, error: validation.error };
+  }
+
+  try {
+    const transporter = getOrCreateTransporter(validation.config, createTransport);
+    const info = await transporter.sendMail({
+      from: validation.config.from,
+      to: cleanTo,
+      subject: cleanSubject,
+      ...(cleanText ? { text: cleanText } : {}),
+      ...(cleanHtml ? { html: cleanHtml } : {}),
+      ...(cleanReplyTo ? { replyTo: cleanReplyTo } : {}),
+      ...(Array.isArray(attachments) && attachments.length > 0 ? { attachments } : {})
+    });
+
+    return {
+      sent: true,
+      provider: "gmail",
+      messageId: info?.messageId || null
+    };
+  } catch (err) {
+    console.error(
+      `[email] Gmail SMTP send failed to ${maskEmail(cleanTo)}:`,
+      err?.code || err?.responseCode || err?.name || "Error"
+    );
+    return {
+      sent: false,
+      provider: "gmail",
+      error: "Email delivery failed."
+    };
+  }
+}
+
+export async function sendDownloadEmail(
+  { to, productName, downloadUrl, expiresAt, maxDownloads, isFree = false },
+  env = getEnv(),
+  transportOpts = {}
+) {
   const formattedExpiry = new Date(expiresAt).toUTCString();
-  const safeName = escapeHtml(productName);
+  const safeProductTitle = String(productName || "Digital Playbook").replace(/[\r\n\0]+/g, " ").trim();
+  const safeName = escapeHtml(safeProductTitle);
   const safeUrl = escapeHtml(downloadUrl);
   const subject = isFree
-    ? `Your free guide: ${productName}`
-    : `Your purchase is ready: ${productName}`;
+    ? `Your free guide: ${safeProductTitle}`
+    : `Your purchase is ready: ${safeProductTitle}`;
 
   const text = [
-    `Thank you for ${isFree ? "claiming" : "purchasing"} ${productName} from Ankit Rathod.`,
+    `Thank you for ${isFree ? "claiming" : "purchasing"} ${safeProductTitle} from Ankit Rathod.`,
     "",
     "Download your file here:",
     downloadUrl,
@@ -58,45 +295,20 @@ export async function sendDownloadEmail(
     </p>
   </div>`;
 
-  const response = await fetch("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.resendApiKey}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      from: env.emailFrom,
-      to: [to],
-      subject,
-      text,
-      html
-    })
-  });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    console.error(`[email] Resend failed (${response.status}): ${body.slice(0, 140)}`);
-    return { sent: false, provider: "resend" };
-  }
-
-  return { sent: true, provider: "resend" };
+  return sendEmail({ to, subject, text, html }, env, transportOpts);
 }
 
 export async function sendAdminGateOtpEmail(
   { to, code, expiresMinutes = 5 },
   env = getEnv(),
-  fetchImpl = fetch
+  transportOpts = {}
 ) {
-  if (env.emailProvider !== "resend" || !env.resendApiKey || !env.emailFrom) {
-    console.warn(`[email] Admin gate OTP skipped: provider=${env.emailProvider} not configured.`);
-    return { sent: false, provider: "none" };
-  }
-
-  const safeCode = escapeHtml(String(code || "").trim());
+  const cleanCode = String(code || "").trim();
+  const safeCode = escapeHtml(cleanCode);
   const text = [
     "Owner Access Verification Code",
     "",
-    `Your verification code is: ${String(code || "").trim()}`,
+    `Your verification code is: ${cleanCode}`,
     `This code expires in ${expiresMinutes} minutes and can only be used once.`,
     "",
     "If you did not request access to /admin, ignore this message and review Vercel security logs."
@@ -115,27 +327,9 @@ export async function sendAdminGateOtpEmail(
     </p>
   </div>`;
 
-  const response = await fetchImpl("https://api.resend.com/emails", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.resendApiKey}`,
-      "Content-Type": "application/json"
-    },
-    body: JSON.stringify({
-      from: env.emailFrom,
-      to: [to],
-      subject: "Admin access verification code",
-      text,
-      html
-    }),
-    signal: AbortSignal.timeout(8000)
-  });
-
-  if (!response.ok) {
-    const body = await response.text().catch(() => "");
-    console.error(`[email] Admin OTP Resend failed (${response.status}): ${body.slice(0, 140)}`);
-    return { sent: false, provider: "resend" };
-  }
-
-  return { sent: true, provider: "resend" };
+  return sendEmail(
+    { to, subject: "Admin access verification code", text, html },
+    env,
+    transportOpts
+  );
 }

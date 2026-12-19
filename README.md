@@ -77,9 +77,13 @@ Configure all of these in **Vercel → Project Settings → Environment Variable
 | `TURNSTILE_SECRET_KEY` | **Server-only Secret** | Cloudflare Turnstile server secret key |
 | `UPSTASH_REDIS_REST_URL` | **Server-only** | Upstash Redis REST URL for distributed rate limiting |
 | `UPSTASH_REDIS_REST_TOKEN` | **Server-only Secret** | Upstash Redis REST token |
-| `EMAIL_PROVIDER` | Server | `resend` (or `none` for local testing without email) |
-| `RESEND_API_KEY` | **Server-only Secret** | Resend API key |
-| `EMAIL_FROM` | Server | Verified sender address, e.g. `Ankit Rathod <downloads@yourdomain.com>` |
+| `EMAIL_PROVIDER` | Server | `gmail` (or `none` for local testing without email) |
+| `EMAIL_FROM` | Server | Sender address, e.g. `Your Business Name <your-gmail-address@gmail.com>` |
+| `SMTP_HOST` | Server | `smtp.gmail.com` |
+| `SMTP_PORT` | Server | `465` |
+| `SMTP_SECURE` | Server | `true` |
+| `SMTP_USER` | **Server-only Secret** | Your Gmail address |
+| `SMTP_PASS` | **Server-only Secret** | Google App Password |
 | `IP_HASH_SECRET` | **Server-only Secret** | Random 64-char hex string (`openssl rand -hex 32`) for hashing download log IPs |
 | `SITE_URL` | Server | Canonical origin (e.g. `https://ankitrathod.in`) |
 | `ALLOWED_ORIGINS` | Server | Comma-separated allowed CORS origins (e.g. `https://ankitrathod.in`) |
@@ -153,7 +157,7 @@ In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded a
 `/admin` and `/api/admin` are gated server-side **before** the Supabase login page or admin JS/CSS are served:
 1. Set `ADMIN_OWNER_EMAIL` to your exact owner email address in Vercel Environment Variables.
 2. Generate `ADMIN_GATE_SECRET` (`openssl rand -hex 32`) and `ADMIN_GATE_RECOVERY_KEY` (`openssl rand -hex 24`) and add them to Vercel Environment Variables.
-3. Ensure `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `EMAIL_FROM` are configured so one-time access codes can be sent (or use `ADMIN_GATE_RECOVERY_KEY` if needed).
+3. Ensure `EMAIL_PROVIDER=gmail`, `EMAIL_FROM`, `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER`, and `SMTP_PASS` (Google App Password) are configured so one-time access codes can be sent (or use `ADMIN_GATE_RECOVERY_KEY` if needed).
 4. Optional: If proxying your custom domain through Cloudflare Access, set `ADMIN_GATE_MODE=cloudflare` (or `cloudflare+otp`), `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, and `TRUST_CLOUDFLARE_PROXY=true`. Direct `*.vercel.app` bypass attempts without the signed Cloudflare JWT are automatically rejected with HTTP `403`.
 
 ---
@@ -177,11 +181,11 @@ In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded a
 
 ---
 
-## 5. Turnstile, Upstash Redis & Resend Email Setup
+## 5. Turnstile, Upstash Redis & Gmail SMTP Setup
 
 - **Cloudflare Turnstile:** Create a widget (Managed mode) for your domain + `localhost` in Cloudflare Dashboard → copy Site Key & Secret Key.
 - **Upstash Redis:** Create a free Redis database in Upstash Console → copy REST URL and REST Token into `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN`.
-- **Resend:** Verify your sending domain (SPF/DKIM DNS records) in Resend, create an API key, set `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `EMAIL_FROM`.
+- **Gmail SMTP (Nodemailer):** Enable 2-Step Verification on your Google account, generate a Google App Password, and configure `EMAIL_PROVIDER=gmail`, `EMAIL_FROM`, `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER`, and `SMTP_PASS` in Vercel → Project → Settings → Environment Variables → Production.
 
 ---
 
@@ -203,6 +207,6 @@ In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded a
 - [ ] Set `CASHFREE_ENV=production` along with Production `CASHFREE_APP_ID` and `CASHFREE_SECRET_KEY` in Vercel.
 - [ ] Configure the **Production** Cashfree webhook pointing to `https://<your-domain>/api/cashfree-webhook`.
 - [ ] Remove legacy `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` variables in Vercel once verified.
-- [ ] Confirm `SUPABASE_URL`, `SITE_URL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_*`, `TURNSTILE_*`, and `RESEND_*` are set for Production.
+- [ ] Confirm `SUPABASE_URL`, `SITE_URL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_*`, `TURNSTILE_*`, `EMAIL_*`, and `SMTP_*` are set for Production.
 - [ ] Confirm at least one published product has a verified `.pdf`/`.zip` uploaded via `/admin`.
 - [ ] Execute one real small purchase (e.g. a ₹10 test item or temporary ₹10 price) end-to-end: checkout → confirmation page → email receipt → download file → refund in Cashfree Dashboard → verify token is revoked.
