@@ -136,6 +136,52 @@ export async function inspectUploadedObjectStream(readableStream, expectedKind, 
   };
 }
 
+async function archiveProductRecord({ supabase, userId, product, orderCount, entitlementCount }) {
+  if (product.status === "archived") {
+    return {
+      ok: true,
+      mode: "archived",
+      archived: true,
+      already_archived: true,
+      product_id: product.id,
+      order_count: orderCount,
+      entitlement_count: entitlementCount,
+      message: `"${product.name}" is already archived. Orders and paid customer downloads remain intact.`
+    };
+  }
+
+  const { error: archErr } = await supabase
+    .from("products")
+    .update({ status: "archived", archived_at: new Date().toISOString() })
+    .eq("id", product.id);
+
+  if (archErr) {
+    if (archErr.code === "23514") {
+      throw new HttpError(
+        409,
+        "Database archive migration (202612190003_archive_products.sql) is required before archiving products with orders."
+      );
+    }
+    throw archErr;
+  }
+
+  await writeAuditLog(supabase, userId, "archive_product", "product", product.id, {
+    slug: product.slug,
+    order_count: orderCount,
+    entitlement_count: entitlementCount
+  });
+
+  return {
+    ok: true,
+    mode: "archived",
+    archived: true,
+    product_id: product.id,
+    order_count: orderCount,
+    entitlement_count: entitlementCount,
+    message: `Archived "${product.name}" (${orderCount} order record${orderCount === 1 ? "" : "s"}, ${entitlementCount} entitlement${entitlementCount === 1 ? "" : "s"} preserved; hidden from store & new purchases).`
+  };
+}
+
 export function createAdminHandler({
   verifyGate = requireAdminGate,
   authenticateAdmin = requireAdminSession,
@@ -540,36 +586,91 @@ export function createAdminHandler({
         const parsed = deleteProductSchema.safeParse(body);
         if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
 
-        const { count: orderCount, error: countErr } = await supabase
-          .from("orders")
-          .select("id", { count: "exact", head: true })
-          .eq("product_id", parsed.data.product_id);
-        if (countErr) throw countErr;
-        if ((orderCount || 0) > 0) {
-          throw new HttpError(
-            409,
-            "Products with existing orders cannot be deleted. Set status to Draft instead."
-          );
+        const productId = parsed.data.product_id;
+        const { data: product, error: prodErr } = await supabase
+          .from("products")
+          .select("id, name, slug, status")
+          .eq("id", productId)
+          .maybeSingle();
+        if (prodErr) throw prodErr;
+        if (!product) {
+          throw new HttpError(404, "Product not found.");
         }
 
-        const { data: fileRow } = await supabase
+        const [ordersCountRes, entitlementsCountRes] = await Promise.all([
+          supabase.from("orders").select("id", { count: "exact", head: true }).eq("product_id", productId),
+          supabase.from("entitlements").select("id", { count: "exact", head: true }).eq("product_id", productId)
+        ]);
+        if (ordersCountRes.error) throw ordersCountRes.error;
+        if (entitlementsCountRes.error) throw entitlementsCountRes.error;
+
+        const orderCount = ordersCountRes.count || 0;
+        const entitlementCount = entitlementsCountRes.count || 0;
+        if (orderCount > 0 || entitlementCount > 0) {
+          const archiveRes = await archiveProductRecord({
+            supabase,
+            userId: user.id,
+            product,
+            orderCount,
+            entitlementCount
+          });
+          return sendJson(res, 200, archiveRes);
+        }
+
+        const { data: fileRow, error: fileLookupErr } = await supabase
           .from("product_files")
           .select("storage_path")
-          .eq("product_id", parsed.data.product_id)
+          .eq("product_id", productId)
           .maybeSingle();
+        if (fileLookupErr) throw fileLookupErr;
 
-        if (fileRow?.storage_path) {
-          await supabase.storage.from("product-files").remove([fileRow.storage_path]).catch(() => {});
-        }
-
-        const { error: delErr } = await supabase
+        const { data: deletedProduct, error: delErr } = await supabase
           .from("products")
           .delete()
-          .eq("id", parsed.data.product_id);
-        if (delErr) throw delErr;
+          .eq("id", productId)
+          .select("id")
+          .maybeSingle();
 
-        await writeAuditLog(supabase, user.id, "delete_product", "product", parsed.data.product_id);
-        return sendJson(res, 200, { ok: true });
+        if (delErr) {
+          if (delErr.code === "23503") {
+            const archiveRes = await archiveProductRecord({
+              supabase,
+              userId: user.id,
+              product,
+              orderCount: 1,
+              entitlementCount: 0
+            });
+            return sendJson(res, 200, archiveRes);
+          }
+          throw delErr;
+        }
+        if (!deletedProduct) {
+          throw new HttpError(404, "Product not found.");
+        }
+
+        let storageDeleted = true;
+        if (fileRow?.storage_path) {
+          const { error: rmErr } = await supabase.storage
+            .from("product-files")
+            .remove([fileRow.storage_path]);
+          if (rmErr) {
+            storageDeleted = false;
+            console.error("[admin] failed to remove deleted product storage object:", rmErr.message || "Unknown");
+          }
+        }
+
+        await writeAuditLog(supabase, user.id, "delete_product", "product", productId, {
+          slug: product.slug,
+          storage_deleted: storageDeleted
+        });
+        return sendJson(res, 200, {
+          ok: true,
+          mode: "deleted",
+          deleted: true,
+          product_id: productId,
+          storage_deleted: storageDeleted,
+          message: `Deleted "${product.name}" permanently.`
+        });
       }
 
       logSecurityEvent("admin_unknown_action", { action });

@@ -371,6 +371,17 @@ function createMockSupabase() {
       }
 
       if (state.op === "delete") {
+        const toDelete = rows.filter(matches);
+        if (table === "products") {
+          for (const prod of toDelete) {
+            const hasRef =
+              db.orders.some((o) => o.product_id === prod.id) ||
+              db.entitlements.some((e) => e.product_id === prod.id);
+            if (hasRef) {
+              return { data: null, error: { code: "23503", message: "foreign_key_violation" } };
+            }
+          }
+        }
         const remaining = [];
         const deleted = [];
         for (const r of rows) {
@@ -378,7 +389,16 @@ function createMockSupabase() {
           else remaining.push(r);
         }
         db[table] = remaining;
-        return { data: deleted, error: null };
+        if (table === "products" && deleted.length > 0) {
+          const deletedIds = new Set(deleted.map((d) => d.id));
+          db.product_files = db.product_files.filter((f) => !deletedIds.has(f.product_id));
+        }
+        const enriched = deleted.map((r) => enrichRow(table, r));
+        if (state.singleMode === "maybeSingle") return { data: enriched[0] || null, error: null };
+        if (state.singleMode === "single") {
+          return enriched[0] ? { data: enriched[0], error: null } : { data: null, error: { message: "Not found" } };
+        }
+        return { data: enriched, error: null };
       }
 
       const selected = rows.filter(matches).map((r) => enrichRow(table, r));
@@ -440,7 +460,7 @@ function createMockSupabase() {
         !order ||
         order.status !== "paid" ||
         !product ||
-        product.status !== "published" ||
+        !["published", "archived"].includes(product.status) ||
         !file ||
         ent.revoked ||
         new Date(ent.expires_at).getTime() <= now ||
@@ -2890,4 +2910,313 @@ test("Email-dependent API routes (claim-free, verify-payment, webhook, admin res
   assert.equal(sentMails[4].to, "owner@example.com");
   assert.equal(sentMails[4].subject, "Admin access verification code");
   assert.ok(otpRes.getHeader("set-cookie"), "Challenge cookie should be set after OTP SMTP send");
+});
+
+test("Product deletion workflow: safe hard-delete for unused products, safe archive with order/entitlement preservation, auth & error handling", async () => {
+  const mockDb = createMockSupabase();
+  const realAdminAuth = (req, env) => requireAdminSession(req, env, { getSupabase: () => mockDb });
+
+  // 1. Unauthenticated / unauthorized deletion attempts fail cleanly (401 / 403)
+  const unauthAdmin = createAdminHandler({
+    verifyGate: () => ({ ok: true, method: "otp", email: "owner@example.com" }),
+    authenticateAdmin: realAdminAuth
+  });
+  const noAuthRes = makeRes();
+  await unauthAdmin(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json" },
+      body: { product_id: "33333333-3333-4333-8333-333333333333" }
+    }),
+    noAuthRes
+  );
+  assert.equal(noAuthRes.statusCode, 401);
+  assert.equal(mockDb.db.products.length, 3, "Unauthenticated request must not delete any product");
+
+  const header = Buffer.from(JSON.stringify({ alg: "HS256" })).toString("base64url");
+  const badAdminJwt = `${header}.${Buffer.from(
+    JSON.stringify({ sub: "customer-user-99", aal: "aal2", iat: Math.floor(Date.now() / 1000) })
+  ).toString("base64url")}.sig`;
+  mockDb.auth = {
+    async getUser() {
+      return { data: { user: { id: "customer-user-99" } }, error: null };
+    }
+  };
+  const nonAdminRes = makeRes();
+  await unauthAdmin(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: `Bearer ${badAdminJwt}` },
+      body: { product_id: "33333333-3333-4333-8333-333333333333" }
+    }),
+    nonAdminRes
+  );
+  assert.equal(nonAdminRes.statusCode, 403);
+  assert.equal(mockDb.db.products.length, 3, "Non-admin user must be denied with 403");
+
+  const adminHandler = createAdminHandler({
+    verifyGate: () => ({ ok: true, method: "otp", email: "owner@example.com" }),
+    authenticateAdmin: async () => ({
+      supabase: mockDb,
+      user: { id: "admin-user-1", email: "owner@example.com" }
+    })
+  });
+
+  // 2. Invalid UUID rejected with 400
+  const invalidIdRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: "not-a-valid-uuid" }
+    }),
+    invalidIdRes
+  );
+  assert.equal(invalidIdRes.statusCode, 400);
+
+  // 3. Nonexistent product returns 404 without touching other products or storage
+  const missingRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: "99999999-9999-4999-8999-999999999999" }
+    }),
+    missingRes
+  );
+  assert.equal(missingRes.statusCode, 404);
+  assert.equal(mockDb.db.removedStoragePaths.length, 0);
+
+  // 4. Delete an unused test product with attached file -> DB deleted first, storage removed after, other products intact
+  mockDb.db.product_files.push({
+    id: "aaaa3333-3333-4333-8333-333333333333",
+    product_id: "33333333-3333-4333-8333-333333333333",
+    storage_path: "99999999-9999-4999-8999-999999999993.pdf",
+    original_name: "draft-temp.pdf",
+    mime_type: "application/pdf",
+    size_bytes: 512,
+    sha256: "c".repeat(64)
+  });
+  const delUnusedRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: "33333333-3333-4333-8333-333333333333" }
+    }),
+    delUnusedRes
+  );
+  assert.equal(delUnusedRes.statusCode, 200);
+  const delUnusedBody = delUnusedRes.json();
+  assert.equal(delUnusedBody.ok, true);
+  assert.equal(delUnusedBody.mode, "deleted");
+  assert.equal(delUnusedBody.deleted, true);
+  assert.ok(!mockDb.db.products.some((p) => p.id === "33333333-3333-4333-8333-333333333333"));
+  assert.equal(mockDb.db.products.length, 2, "Unrelated products must remain untouched");
+  assert.ok(mockDb.db.removedStoragePaths.includes("99999999-9999-4999-8999-999999999993.pdf"));
+  assert.ok(!mockDb.db.product_files.some((f) => f.product_id === "33333333-3333-4333-8333-333333333333"));
+
+  // 5. Product with abandoned checkout ('created') AND paid order + active entitlement gets safely archived, NOT deleted
+  const rawToken = "f".repeat(64);
+  mockDb.db.orders.push(
+    {
+      id: "aaaa0001-0001-4001-8001-000000000001",
+      product_id: "22222222-2222-4222-8222-222222222222",
+      email: "abandoned@example.com",
+      cashfree_order_id: "cf_abandoned_1",
+      amount_paise: 49900,
+      currency: "INR",
+      status: "created"
+    },
+    {
+      id: "aaaa0002-0002-4002-8002-000000000002",
+      product_id: "22222222-2222-4222-8222-222222222222",
+      email: "customer@example.com",
+      cashfree_order_id: "cf_paid_archive_1",
+      amount_paise: 49900,
+      currency: "INR",
+      status: "paid"
+    }
+  );
+  mockDb.db.entitlements.push({
+    id: "eeee0002-0002-4002-8002-000000000002",
+    order_id: "aaaa0002-0002-4002-8002-000000000002",
+    product_id: "22222222-2222-4222-8222-222222222222",
+    token_hash: hashToken(rawToken),
+    expires_at: new Date(Date.now() + 7 * 86400 * 1000).toISOString(),
+    max_downloads: 5,
+    download_count: 0,
+    revoked: false
+  });
+
+  const storageRemovedBeforeArchive = mockDb.db.removedStoragePaths.length;
+  const archiveRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: "22222222-2222-4222-8222-222222222222" }
+    }),
+    archiveRes
+  );
+  assert.equal(archiveRes.statusCode, 200);
+  const archiveBody = archiveRes.json();
+  assert.equal(archiveBody.ok, true);
+  assert.equal(archiveBody.mode, "archived");
+  assert.equal(archiveBody.archived, true);
+  assert.equal(archiveBody.order_count, 2);
+  assert.equal(archiveBody.entitlement_count, 1);
+
+  const archivedProd = mockDb.db.products.find((p) => p.id === "22222222-2222-4222-8222-222222222222");
+  assert.equal(archivedProd.status, "archived");
+  assert.ok(archivedProd.archived_at);
+  assert.equal(mockDb.db.orders.length, 2, "Historical orders must NEVER be deleted");
+  assert.equal(mockDb.db.entitlements.length, 1, "Customer entitlements must NEVER be deleted");
+  assert.equal(
+    mockDb.db.removedStoragePaths.length,
+    storageRemovedBeforeArchive,
+    "Storage file must remain intact when product is archived"
+  );
+
+  // Repeat delete on already archived product is idempotent
+  const repeatArchiveRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: "22222222-2222-4222-8222-222222222222" }
+    }),
+    repeatArchiveRes
+  );
+  assert.equal(repeatArchiveRes.statusCode, 200);
+  assert.equal(repeatArchiveRes.json().already_archived, true);
+
+  // 6. Archived product is hidden from /api/products & blocked from new orders, while paid customer download still works!
+  const pubRes = makeRes();
+  await createProductsHandler({ getSupabase: () => mockDb })(makeReq({ method: "GET" }), pubRes);
+  assert.equal(pubRes.statusCode, 200);
+  assert.equal(pubRes.json().products.length, 1);
+  assert.equal(pubRes.json().products[0].id, "11111111-1111-4111-8111-111111111111");
+
+  const newOrderRes = makeRes();
+  await createCreateOrderHandler({
+    getSupabase: () => mockDb,
+    cashfreeCreateOrder: async () => {
+      throw new Error("Should not create Cashfree order for archived product");
+    }
+  })(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { product_id: "22222222-2222-4222-8222-222222222222", email: "newbuyer@example.com" }
+    }),
+    newOrderRes
+  );
+  assert.equal(newOrderRes.statusCode, 404);
+
+  const paidDownloadRes = makeRes();
+  await createDownloadHandler({
+    getSupabase: () => mockDb,
+    gaDispatchDownload: async () => ({ sent: false })
+  })(
+    makeReq({
+      method: "GET",
+      url: `/api/download?token=${rawToken}`
+    }),
+    paidDownloadRes
+  );
+  assert.equal(paidDownloadRes.statusCode, 302, "Existing paid customer must keep downloading archived product");
+  assert.ok(String(paidDownloadRes.getHeader("location")).includes("99999999-9999-4999-8999-999999999992.pdf"));
+
+  // 7. DB-first safety: if a product deletion fails with concurrent 23503 FK race, Storage is NOT deleted and it falls back to archive
+  const raceProdId = "44444444-4444-4444-8444-444444444444";
+  mockDb.db.products.push({
+    id: raceProdId,
+    slug: "race-product",
+    name: "Race Condition Product",
+    category: "Test",
+    description: "Desc",
+    label_text: "Pack",
+    price_paise: 10000,
+    currency: "INR",
+    color: "#233F7A",
+    text_color: "#F7F5F0",
+    status: "published",
+    is_free: false,
+    sort_order: 4,
+    created_at: new Date().toISOString()
+  });
+  mockDb.db.product_files.push({
+    id: "aaaa4444-4444-4444-8444-444444444444",
+    product_id: raceProdId,
+    storage_path: "99999999-9999-4999-8999-999999999994.pdf",
+    original_name: "race.pdf",
+    mime_type: "application/pdf",
+    size_bytes: 256,
+    sha256: "d".repeat(64)
+  });
+  const origFrom = mockDb.from;
+  let injectedRaceOrder = false;
+  mockDb.from = (table) => {
+    const builder = origFrom(table);
+    const origDelete = builder.delete.bind(builder);
+    builder.delete = () => {
+      if (table === "products" && !injectedRaceOrder) {
+        injectedRaceOrder = true;
+        mockDb.db.orders.push({
+          id: "aaaa0003-0003-4003-8003-000000000003",
+          product_id: raceProdId,
+          email: "concurrent@example.com",
+          cashfree_order_id: "cf_race_1",
+          amount_paise: 10000,
+          currency: "INR",
+          status: "created"
+        });
+      }
+      return origDelete();
+    };
+    return builder;
+  };
+  const storageBeforeRace = mockDb.db.removedStoragePaths.length;
+  const raceRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=delete-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: raceProdId }
+    }),
+    raceRes
+  );
+  assert.equal(raceRes.statusCode, 200);
+  assert.equal(raceRes.json().mode, "archived");
+  assert.equal(
+    mockDb.db.removedStoragePaths.length,
+    storageBeforeRace,
+    "Storage file must NOT be removed when FK prevents product delete"
+  );
+
+  // 8. Migration SQL & Admin UI invariants
+  const archSql = fs.readFileSync(
+    path.join(process.cwd(), "supabase/migrations/202612190003_archive_products.sql"),
+    "utf8"
+  );
+  assert.match(archSql, /check\s*\(status in \('draft', 'published', 'archived'\)\)/i);
+  assert.match(archSql, /p\.status in \('published', 'archived'\)/i);
+  assert.match(archSql, /grant execute on function public\.claim_download_token.*to service_role/i);
+
+  const adminHtml = fs.readFileSync(path.join(process.cwd(), "admin/index.html"), "utf8");
+  assert.match(adminHtml, /id="products-status"/);
+  assert.match(adminHtml, /value="archived"/);
+
+  const adminJs = fs.readFileSync(path.join(process.cwd(), "admin/admin.js"), "utf8");
+  assert.match(adminJs, /deletingProductIds/);
+  assert.match(adminJs, /setStatus\("#products-status"/);
 });

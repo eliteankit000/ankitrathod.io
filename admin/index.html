@@ -175,6 +175,7 @@
         <select id="prod-status" name="status">
          <option value="draft">Draft (hidden)</option>
          <option value="published">Published (live)</option>
+         <option value="archived" hidden>Archived (hidden)</option>
         </select>
        </div>
        <div class="field">
@@ -222,6 +223,7 @@
      <h2>Catalog Products</h2>
      <button id="refresh-products-btn" class="btn ghost btn-sm" type="button">Refresh</button>
     </div>
+    <p id="products-status" class="status" role="status"></p>
     <div class="table-wrap">
      <table>
       <thead><tr><th>Order</th><th>Title &amp; Category</th><th>Price</th><th>File</th><th>Status</th><th>Actions</th></tr></thead>

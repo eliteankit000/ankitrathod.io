@@ -29,6 +29,7 @@
   let currentSubscribers = [];
   let pendingEnrollFactorId = null;
   let inactivityTimer = null;
+  const deletingProductIds = new Set();
   const SESSION_IDLE_MS = 60 * 60 * 1000;
 
   async function apiAdmin(method, action, body, queryParams = {}) {
@@ -309,6 +310,10 @@
         sort_order: Number.isFinite(sortOrder) ? sortOrder : 0
       };
 
+      if (existing?.status === "archived" && status !== "archived") {
+        record.archived_at = null;
+      }
+
       let productId = id;
       if (id) {
         const { error } = await supabaseClient.from("products").update(record).eq("id", id);
@@ -402,7 +407,8 @@
       const fileTd = el("td", "", fileRow ? `${fileRow.original_name} (${formatBytes(fileRow.size_bytes)})` : "None");
 
       const statusTd = el("td");
-      const badge = el("span", `badge ${p.status === "published" ? "ok" : ""}`, p.status);
+      const badgeCls = p.status === "published" ? "ok" : p.status === "archived" ? "warn" : "";
+      const badge = el("span", `badge ${badgeCls}`.trim(), p.status);
       statusTd.append(badge);
 
       const actTd = el("td");
@@ -411,17 +417,29 @@
       editBtn.type = "button";
       editBtn.addEventListener("click", () => populateProductForm(p));
 
-      const toggleBtn = el(
-        "button",
-        "btn ghost btn-sm",
-        p.status === "published" ? "Unpublish" : "Publish"
-      );
+      const toggleLabel =
+        p.status === "published"
+          ? "Unpublish"
+          : p.status === "archived"
+          ? "Restore Draft"
+          : "Publish";
+      const toggleBtn = el("button", "btn ghost btn-sm", toggleLabel);
       toggleBtn.type = "button";
       toggleBtn.addEventListener("click", () => toggleProductStatus(p, Boolean(fileRow)));
 
-      const delBtn = el("button", "btn ghost btn-sm", "Delete");
+      const delBtn = el(
+        "button",
+        "btn ghost btn-sm",
+        p.status === "archived" ? "Archived" : deletingProductIds.has(p.id) ? "Deleting…" : "Delete"
+      );
       delBtn.type = "button";
-      delBtn.addEventListener("click", () => deleteProduct(p));
+      if (p.status === "archived") {
+        delBtn.disabled = true;
+        delBtn.title = "Archived products remain stored for order and download history.";
+      } else {
+        delBtn.disabled = deletingProductIds.has(p.id);
+        delBtn.addEventListener("click", () => deleteProduct(p, delBtn));
+      }
 
       actGroup.append(editBtn, toggleBtn, delBtn);
       actTd.append(actGroup);
@@ -449,33 +467,80 @@
   }
 
   async function toggleProductStatus(prod, hasFile) {
-    const nextStatus = prod.status === "published" ? "draft" : "published";
+    const nextStatus = prod.status === "published" ? "draft" : prod.status === "archived" ? "draft" : "published";
     if (nextStatus === "published" && !hasFile) {
-      setStatus("#global-banner", `Upload a PDF or ZIP before publishing "${prod.name}".`, true);
+      const msg = `Upload a PDF or ZIP before publishing "${prod.name}".`;
+      setStatus("#products-status", msg, true);
+      setStatus("#global-banner", msg, true);
       return;
+    }
+    const updates = { status: nextStatus };
+    if (prod.status === "archived") {
+      updates.archived_at = null;
     }
     const { error } = await supabaseClient
       .from("products")
-      .update({ status: nextStatus })
+      .update(updates)
       .eq("id", prod.id);
     if (error) {
+      setStatus("#products-status", error.message, true);
       setStatus("#global-banner", error.message, true);
       return;
     }
     await writeClientAudit("toggle_publish", "product", prod.id, { status: nextStatus });
     await loadProducts();
+    const okMsg =
+      prod.status === "archived"
+        ? `Restored "${prod.name}" to Draft.`
+        : `Updated "${prod.name}" status to ${nextStatus}.`;
+    setStatus("#products-status", okMsg, false);
+    setStatus("#global-banner", okMsg, false);
   }
 
-  async function deleteProduct(prod) {
-    if (!window.confirm(`Delete "${prod.name}" permanently? Products with orders cannot be deleted.`)) {
+  async function deleteProduct(prod, triggerBtn = null) {
+    if (deletingProductIds.has(prod.id)) return;
+    if (
+      !window.confirm(
+        `Delete "${prod.name}"?\n\nUnused products are deleted permanently. Products with orders or customer entitlements are safely archived instead so purchase history and downloads remain intact.`
+      )
+    ) {
       return;
     }
+
+    deletingProductIds.add(prod.id);
+    if (triggerBtn) {
+      triggerBtn.disabled = true;
+      triggerBtn.textContent = "Deleting…";
+    }
+    setStatus("#products-status", `Deleting "${prod.name}"…`, false);
+    setStatus("#global-banner", `Deleting "${prod.name}"…`, false);
+
     try {
-      await apiAdmin("POST", "delete-product", { product_id: prod.id });
+      const result = await apiAdmin("POST", "delete-product", { product_id: prod.id });
+      if (result?.deleted && $("#prod-id").value.trim() === prod.id) {
+        resetProductForm(Math.max(0, currentProducts.length - 1));
+      }
       await loadProducts();
-      setStatus("#global-banner", `Deleted "${prod.name}".`, false);
+      await loadDashboard(apiAdmin).catch(() => {});
+      const msg =
+        result?.message ||
+        (result?.archived
+          ? `Archived "${prod.name}" (orders & customer access preserved).`
+          : `Deleted "${prod.name}".`);
+      setStatus("#products-status", msg, false);
+      setStatus("#global-banner", msg, false);
     } catch (err) {
-      setStatus("#global-banner", err.message, true);
+      if (triggerBtn) {
+        triggerBtn.disabled = false;
+        triggerBtn.textContent = "Delete";
+      }
+      if (!err?.handled) {
+        const errMsg = err?.message || "Failed to delete product.";
+        setStatus("#products-status", errMsg, true);
+        setStatus("#global-banner", errMsg, true);
+      }
+    } finally {
+      deletingProductIds.delete(prod.id);
     }
   }
 
