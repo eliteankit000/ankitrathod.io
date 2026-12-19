@@ -104,7 +104,7 @@
   <div><p class="label">FAQ</p><h2 class="mt-18">Before you begin.</h2></div>
   <div>
    <details name="faq"><summary>What do I receive after purchasing?</summary><p>A digital PDF or ZIP resource delivered instantly via a private download link on the confirmation page and by email. No physical items are shipped.</p></details>
-   <details name="faq"><summary>How do I download my file?</summary><p>Enter your email and complete checkout with Razorpay (INR). Once payment is confirmed, your download link appears immediately on the confirmation page and is also emailed to you with up to 5 downloads over 7 days.</p></details>
+   <details name="faq"><summary>How do I download my file?</summary><p>Enter your email and complete checkout with Cashfree (INR). Once payment is confirmed, your download link appears immediately on the confirmation page and is also emailed to you with up to 5 downloads over 7 days.</p></details>
    <details name="faq"><summary>Are these business ideas suitable for beginners?</summary><p>They are written with first-time founders in mind. Some models need particular skills or capital, so read the product description before you buy.</p></details>
    <details name="faq"><summary>Do the guides include complete setup instructions?</summary><p>Each idea pack is built to cover the customer, the offer, the setup, and the first customer. Check each product description for what it contains. No guide can cover every local rule, licence, or tax, so verify those yourself.</p></details>
    <details name="faq"><summary>How much money do I need to start?</summary><p>It depends on the business model, your location, and the tools you already have. Validate demand before you spend on anything large.</p></details>
@@ -162,9 +162,11 @@
  <form id="checkout-form" class="modal-form" novalidate>
   <label class="label" for="checkout-email">Email for download link &amp; receipt</label>
   <input id="checkout-email" type="email" name="email" autocomplete="email" placeholder="you@example.com" required>
+  <label class="label" for="checkout-phone">Mobile number for checkout</label>
+  <input id="checkout-phone" type="tel" name="phone" autocomplete="tel" inputmode="tel" placeholder="9876543210" required>
   <p class="consent-note">By proceeding to payment, you agree to our <a href="/terms">Terms</a>, <a href="/privacy">Privacy Policy</a>, <a href="/refund-policy">Refund Policy</a>, and <a href="/delivery-policy">Digital Delivery Policy</a>.</p>
   <div class="modal-actions">
-   <button class="btn" type="submit">Proceed to Razorpay</button>
+   <button class="btn" type="submit">Proceed to Payment</button>
    <button class="btn ghost" type="button" data-close-dialog>Cancel</button>
   </div>
  </form>

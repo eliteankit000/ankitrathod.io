@@ -64,7 +64,7 @@ export function createClaimFreeHandler({
       }
 
       if (product.price_paise !== 0) {
-        throw new HttpError(400, "Paid products require Razorpay checkout.");
+        throw new HttpError(400, "Paid products require Cashfree checkout.");
       }
 
       const files = Array.isArray(product.product_files)
@@ -85,7 +85,7 @@ export function createClaimFreeHandler({
           id: internalOrderId,
           product_id: product.id,
           email,
-          razorpay_order_id: `free_${internalOrderId}`,
+          cashfree_order_id: `free_${internalOrderId}`,
           amount_paise: 0,
           currency: "INR",
           status: "paid",

@@ -357,7 +357,7 @@
         transaction_id: receipt.order_id,
         currency: "INR",
         value: paiseToInr(receipt.amount_paise),
-        payment_type: "razorpay",
+        payment_type: "cashfree",
         items: [item]
       });
     }

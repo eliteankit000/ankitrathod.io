@@ -37,16 +37,31 @@ export const analyticsContextSchema = z
   .optional()
   .catch(undefined);
 
+export const phoneSchema = z
+  .string()
+  .trim()
+  .transform((v) => v.replace(/[\s()-]+/g, ""))
+  .refine(
+    (v) => /^(?:\d{10}|\+[1-9]\d{7,14})$/.test(v),
+    "Enter a valid 10-digit mobile number (or include country code, e.g. +919876543210)."
+  );
+
+export const cashfreeOrderIdSchema = z
+  .string()
+  .trim()
+  .min(3, "Invalid order identifier.")
+  .max(80, "Invalid order identifier.")
+  .regex(/^[A-Za-z0-9_-]{3,80}$/, "Invalid order identifier.");
+
 export const createOrderSchema = z.object({
   product_id: uuidSchema,
   email: emailSchema,
+  phone: phoneSchema.optional(),
   analytics: analyticsContextSchema
 });
 
 export const verifyPaymentSchema = z.object({
-  razorpay_order_id: z.string().trim().min(4).max(80),
-  razorpay_payment_id: z.string().trim().min(4).max(80),
-  razorpay_signature: z.string().trim().regex(/^[0-9a-f]{64}$/i, "Invalid payment signature format.")
+  order_id: cashfreeOrderIdSchema
 });
 
 export const claimFreeSchema = z.object({

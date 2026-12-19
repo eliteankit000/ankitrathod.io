@@ -43,14 +43,19 @@ export function getEnv(source = process.env) {
 
   const maxUploadMb = parsePositiveInt(source.MAX_UPLOAD_MB, 100, { min: 1, max: 500 });
 
+  const rawCashfreeEnv = (source.CASHFREE_ENV || "").trim().toLowerCase();
+  const cashfreeEnv = rawCashfreeEnv === "production" ? "production" : "sandbox";
+  const cashfreeApiVersion = (source.CASHFREE_API_VERSION || "2025-01-01").trim() || "2025-01-01";
+
   return {
     nodeEnv: source.NODE_ENV || "development",
     supabaseUrl: (source.SUPABASE_URL || "").trim().replace(/\/+$/, ""),
     supabaseAnonKey: (source.SUPABASE_ANON_KEY || "").trim(),
     supabaseServiceRoleKey: (source.SUPABASE_SERVICE_ROLE_KEY || "").trim(),
-    razorpayKeyId: (source.RAZORPAY_KEY_ID || "").trim(),
-    razorpayKeySecret: (source.RAZORPAY_KEY_SECRET || "").trim(),
-    razorpayWebhookSecret: (source.RAZORPAY_WEBHOOK_SECRET || "").trim(),
+    cashfreeAppId: (source.CASHFREE_APP_ID || "").trim(),
+    cashfreeSecretKey: (source.CASHFREE_SECRET_KEY || "").trim(),
+    cashfreeEnv,
+    cashfreeApiVersion,
     turnstileSiteKey: (source.TURNSTILE_SITE_KEY || "").trim(),
     turnstileSecretKey: (source.TURNSTILE_SECRET_KEY || "").trim(),
     gaMeasurementId: (source.GA_MEASUREMENT_ID || "").trim(),

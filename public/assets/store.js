@@ -12,7 +12,7 @@
   };
 
   let runtimeConfig = {
-    razorpayKeyId: "",
+    cashfreeMode: "sandbox",
     turnstileSiteKey: ""
   };
   let configLoaded = false;
@@ -36,7 +36,8 @@
     free: false
   };
   let turnstileLoaderPromise = null;
-  let razorpayLoaderPromise = null;
+  let cashfreeLoaderPromise = null;
+  let checkoutInFlight = false;
   let revealObserver = null;
   let catalogImpressionObserver = null;
   let catalogListTracked = false;
@@ -101,7 +102,7 @@
     });
   }
 
-  function loadExternalScript(src, globalCheck) {
+  function loadExternalScript(src, globalCheck, { crossOrigin = "anonymous" } = {}) {
     if (globalCheck()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const existing = document.querySelector(`script[src="${src}"]`);
@@ -128,7 +129,9 @@
       script.src = src;
       script.async = true;
       script.defer = true;
-      script.crossOrigin = "anonymous";
+      if (crossOrigin) {
+        script.crossOrigin = crossOrigin;
+      }
       script.dataset.loadState = "loading";
       script.onload = () => {
         script.dataset.loadState = "loaded";
@@ -143,17 +146,18 @@
     });
   }
 
-  function ensureRazorpayLoaded() {
-    if (!razorpayLoaderPromise) {
-      razorpayLoaderPromise = loadExternalScript(
-        "https://checkout.razorpay.com/v1/checkout.js",
-        () => typeof window.Razorpay === "function"
+  function ensureCashfreeLoaded() {
+    if (!cashfreeLoaderPromise) {
+      cashfreeLoaderPromise = loadExternalScript(
+        "https://sdk.cashfree.com/js/v3/cashfree.js",
+        () => typeof window.Cashfree === "function",
+        { crossOrigin: null }
       ).catch((err) => {
-        razorpayLoaderPromise = null;
+        cashfreeLoaderPromise = null;
         throw err;
       });
     }
-    return razorpayLoaderPromise;
+    return cashfreeLoaderPromise;
   }
 
   function ensureTurnstileLoaded() {
@@ -517,6 +521,9 @@
     price.textContent = `${formatInr(product.price_paise)} — Instant digital download`;
     setDialogStatus(status, "", false);
     form.elements.email.removeAttribute("aria-invalid");
+    form.elements.phone?.removeAttribute("aria-invalid");
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = checkoutInFlight;
     dialog.showModal();
     window.StoreAnalytics?.trackViewItem(product);
   }
@@ -546,13 +553,16 @@
 
   async function handleCheckoutSubmit(event) {
     event.preventDefault();
-    if (!activeProduct) return;
+    if (!activeProduct || checkoutInFlight) return;
 
     const form = event.currentTarget;
     const emailInput = form.elements.email;
+    const phoneInput = form.elements.phone;
     const btn = form.querySelector('button[type="submit"]');
     const status = $("#checkout-status");
     const emailVal = emailInput.value.trim();
+    const rawPhoneVal = phoneInput ? phoneInput.value.trim() : "";
+    const normalizedPhone = rawPhoneVal.replace(/[\s()-]+/g, "");
 
     if (!emailVal || !emailInput.validity.valid) {
       emailInput.setAttribute("aria-invalid", "true");
@@ -561,13 +571,31 @@
       return;
     }
 
+    if (!/^(?:\d{10}|\+[1-9]\d{7,14})$/.test(normalizedPhone)) {
+      emailInput.removeAttribute("aria-invalid");
+      if (phoneInput) {
+        phoneInput.setAttribute("aria-invalid", "true");
+        phoneInput.focus();
+      }
+      setDialogStatus(
+        status,
+        "Enter a valid 10-digit mobile number (or include country code, e.g. +919876543210).",
+        true
+      );
+      return;
+    }
+
     emailInput.removeAttribute("aria-invalid");
+    phoneInput?.removeAttribute("aria-invalid");
     setDialogStatus(status, "Preparing secure checkout…", false);
+    checkoutInFlight = true;
     btn.disabled = true;
     window.StoreAnalytics?.trackBeginCheckout(activeProduct);
 
+    const dialog = $("#checkout-modal");
+
     try {
-      await ensureRazorpayLoaded();
+      await ensureCashfreeLoaded();
 
       const orderRes = await fetch("/api/create-order", {
         method: "POST",
@@ -575,84 +603,103 @@
         body: JSON.stringify({
           product_id: activeProduct.id,
           email: emailVal,
+          phone: normalizedPhone,
           analytics: window.StoreAnalytics?.getOrderAttributionContext()
         })
       });
       const orderData = await orderRes.json().catch(() => ({}));
-      if (!orderRes.ok) {
+      if (!orderRes.ok || !orderData.payment_session_id) {
         throw new Error(orderData.error || "Could not start checkout.");
       }
 
-      const dialog = $("#checkout-modal");
-      dialog.close();
+      const cfMode =
+        (orderData.cashfree_mode || runtimeConfig.cashfreeMode) === "production"
+          ? "production"
+          : "sandbox";
+      const cashfree = window.Cashfree({ mode: cfMode });
 
-      const rzp = new window.Razorpay({
-        key: orderData.key_id || runtimeConfig.razorpayKeyId,
-        amount: orderData.amount_paise,
-        currency: orderData.currency || "INR",
-        name: "Ankit Rathod",
-        description: orderData.product_name || activeProduct.name,
-        order_id: orderData.razorpay_order_id,
-        prefill: { email: emailVal },
-        theme: { color: "#171717" },
-        modal: {
-          ondismiss: () => {
-            btn.disabled = false;
-            dialog.showModal();
-            setDialogStatus(status, "Checkout closed. You were not charged.", true);
-            window.StoreAnalytics?.trackDiagnostic("checkout_abandoned", activeProduct, {
-              stage: "razorpay_modal"
-            });
-          }
-        },
-        handler: async (paymentResp) => {
-          dialog.showModal();
-          setDialogStatus(status, "Verifying payment with Razorpay…", false);
-          try {
-            const verifyRes = await fetch("/api/verify-payment", {
-              method: "POST",
-              headers: { "Content-Type": "application/json", Accept: "application/json" },
-              body: JSON.stringify({
-                razorpay_order_id: paymentResp.razorpay_order_id,
-                razorpay_payment_id: paymentResp.razorpay_payment_id,
-                razorpay_signature: paymentResp.razorpay_signature
-              })
-            });
-            const verifyData = await verifyRes.json().catch(() => ({}));
-            if (!verifyRes.ok) {
-              throw new Error(verifyData.error || "Payment verification failed.");
-            }
-            sessionStorage.setItem("ar_order_receipt", JSON.stringify(verifyData));
-            window.location.href = "/success";
-          } catch (err) {
-            btn.disabled = false;
-            setDialogStatus(
-              status,
-              err.message || "Payment recorded. Check your email for your download link.",
-              true
-            );
-          }
-        }
+      dialog.close();
+      window.StoreAnalytics?.trackDiagnostic("cashfree_opened", activeProduct);
+
+      const result = await cashfree.checkout({
+        paymentSessionId: orderData.payment_session_id,
+        redirectTarget: "_modal"
       });
 
-      rzp.on("payment.failed", (resp) => {
-        btn.disabled = false;
-        dialog.showModal();
+      if (result?.redirect) {
+        if (!dialog.open) dialog.showModal();
+        setDialogStatus(status, "Redirecting to complete payment…", false);
+        return;
+      }
+
+      if (result?.error) {
+        const isAborted = result.error.code === "user_aborted";
+        if (!dialog.open) dialog.showModal();
         setDialogStatus(
           status,
-          resp?.error?.description || "Payment failed. Please try another method.",
+          isAborted
+            ? "Checkout closed. You were not charged."
+            : result.error.message || "Payment could not be completed. Please try again.",
           true
         );
-        window.StoreAnalytics?.trackDiagnostic("payment_failed", activeProduct, {
-          error_code: String(resp?.error?.code || "payment_failed").slice(0, 40)
-        });
-      });
+        window.StoreAnalytics?.trackDiagnostic(
+          isAborted ? "checkout_abandoned" : "payment_failed",
+          activeProduct,
+          isAborted
+            ? { stage: "cashfree_modal" }
+            : { error_code: String(result.error.code || "payment_failed").slice(0, 40) }
+        );
+        checkoutInFlight = false;
+        btn.disabled = false;
+        return;
+      }
 
-      rzp.open();
-      window.StoreAnalytics?.trackDiagnostic("razorpay_opened", activeProduct);
-    } catch (err) {
+      if (result?.paymentDetails) {
+        if (!dialog.open) dialog.showModal();
+        setDialogStatus(status, "Verifying payment with Cashfree…", false);
+
+        const verifyRes = await fetch("/api/verify-payment", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            order_id: orderData.order_id
+          })
+        });
+        const verifyData = await verifyRes.json().catch(() => ({}));
+
+        if (verifyRes.ok && verifyData.status === "paid") {
+          sessionStorage.setItem("ar_order_receipt", JSON.stringify(verifyData));
+          window.location.href = "/success";
+          return;
+        }
+
+        if (verifyRes.ok && verifyData.status === "pending") {
+          setDialogStatus(
+            status,
+            "Payment is pending bank confirmation. Once confirmed, your download link will be sent to your email.",
+            false
+          );
+          window.StoreAnalytics?.trackDiagnostic("payment_pending", activeProduct);
+          checkoutInFlight = false;
+          btn.disabled = false;
+          return;
+        }
+
+        throw new Error(verifyData.error || "Payment could not be verified. Please try again.");
+      }
+
+      checkoutInFlight = false;
       btn.disabled = false;
+      if (!dialog.open) dialog.showModal();
+      setDialogStatus(status, "Checkout closed. You were not charged.", true);
+    } catch (err) {
+      checkoutInFlight = false;
+      btn.disabled = false;
+      if (!dialog.open) dialog.showModal();
       setDialogStatus(status, err.message || "Checkout could not be initialized.", true);
+      window.StoreAnalytics?.trackDiagnostic("payment_failed", activeProduct, {
+        error_code: "checkout_error"
+      });
     }
   }
 

@@ -15,7 +15,7 @@ export default async function handler(req, res) {
     sendJson(res, 200, {
       supabaseUrl: env.supabaseUrl,
       supabaseAnonKey: env.supabaseAnonKey,
-      razorpayKeyId: env.razorpayKeyId,
+      cashfreeMode: env.cashfreeEnv,
       turnstileSiteKey: env.turnstileSiteKey,
       gaMeasurementId: env.gaMeasurementId,
       gaMpEnabled: Boolean(env.gaMeasurementId && env.gaApiSecret),

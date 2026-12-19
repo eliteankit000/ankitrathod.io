@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
-import { getEnv, requireEnvValue } from "./_lib/env.js";
+import { rupeesToPaise, verifyCashfreeWebhookSignature } from "./_lib/cashfree.js";
 import { sendDownloadEmail } from "./_lib/email.js";
 import { issueEntitlementIfAbsent } from "./_lib/entitlements.js";
+import { getEnv, requireEnvValue } from "./_lib/env.js";
+import { dispatchGa4OrderPurchase, dispatchGa4OrderRefund } from "./_lib/ga4.js";
 import {
   applySecurityHeaders,
   handleRouteError,
@@ -9,8 +11,6 @@ import {
   readRawBody,
   sendJson
 } from "./_lib/http.js";
-import { dispatchGa4OrderPurchase, dispatchGa4OrderRefund } from "./_lib/ga4.js";
-import { verifyWebhookSignature } from "./_lib/razorpay.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 
 export const config = {
@@ -23,7 +23,8 @@ export function createWebhookHandler({
   getSupabase = getServiceSupabase,
   deliverEmail = sendDownloadEmail,
   gaDispatchPurchase = dispatchGa4OrderPurchase,
-  gaDispatchRefund = dispatchGa4OrderRefund
+  gaDispatchRefund = dispatchGa4OrderRefund,
+  nowMs = () => Date.now()
 } = {}) {
   return async function handler(req, res) {
     let insertedEventId = null;
@@ -38,15 +39,24 @@ export function createWebhookHandler({
       }
 
       const rawBody = await readRawBody(req, 262144);
-      const signatureHeader = String(req.headers?.["x-razorpay-signature"] || "").trim();
-      if (!signatureHeader) {
-        throw new HttpError(401, "Missing webhook signature.");
+      const signatureHeader = String(req.headers?.["x-webhook-signature"] || "").trim();
+      const timestampHeader = String(req.headers?.["x-webhook-timestamp"] || "").trim();
+      if (!signatureHeader || !timestampHeader) {
+        throw new HttpError(401, "Missing webhook signature headers.");
       }
 
       const env = getEnv();
-      const webhookSecret = requireEnvValue(env.razorpayWebhookSecret, "RAZORPAY_WEBHOOK_SECRET");
+      const secretKey = requireEnvValue(env.cashfreeSecretKey, "CASHFREE_SECRET_KEY");
 
-      if (!verifyWebhookSignature({ rawBodyBuffer: rawBody, signature: signatureHeader, webhookSecret })) {
+      if (
+        !verifyCashfreeWebhookSignature({
+          rawBodyBuffer: rawBody,
+          signature: signatureHeader,
+          timestamp: timestampHeader,
+          secretKey,
+          nowMs: nowMs()
+        })
+      ) {
         throw new HttpError(401, "Invalid webhook signature.");
       }
 
@@ -57,15 +67,19 @@ export function createWebhookHandler({
         throw new HttpError(400, "Invalid webhook payload.");
       }
 
-      const eventType = String(event?.event || "").trim();
+      const eventType = String(event?.type || "").trim();
       if (!eventType) {
-        throw new HttpError(400, "Missing event type.");
+        throw new HttpError(400, "Missing webhook event type.");
       }
 
-      const headerEventId = String(req.headers?.["x-razorpay-event-id"] || "").trim();
+      const headerIdempotencyKey = String(req.headers?.["x-idempotency-key"] || "").trim();
       const eventId =
-        headerEventId ||
-        `hash_${crypto.createHash("sha256").update(rawBody).digest("hex")}`;
+        headerIdempotencyKey ||
+        `cf_${eventType}_${timestampHeader}_${crypto
+          .createHash("sha256")
+          .update(rawBody)
+          .digest("hex")
+          .slice(0, 24)}`;
 
       supabase = getSupabase(env);
 
@@ -83,16 +97,23 @@ export function createWebhookHandler({
       }
       insertedEventId = eventId;
 
-      if (eventType === "payment.captured") {
-        const payment = event?.payload?.payment?.entity;
-        if (!payment?.id || !payment?.order_id) {
-          throw new HttpError(400, "Incomplete payment.captured payload.");
+      if (eventType === "PAYMENT_SUCCESS_WEBHOOK") {
+        const cfOrder = event?.data?.order;
+        const payment = event?.data?.payment;
+        if (!cfOrder?.order_id || !payment?.cf_payment_id) {
+          throw new HttpError(400, "Incomplete PAYMENT_SUCCESS_WEBHOOK payload.");
+        }
+
+        if (String(payment.payment_status || "").toUpperCase() !== "SUCCESS") {
+          return sendJson(res, 200, { ok: true, ignored: "non_success_payment" });
         }
 
         const { data: order, error: orderErr } = await supabase
           .from("orders")
-          .select("id, product_id, email, amount_paise, currency, status, razorpay_payment_id, products(name, slug, category)")
-          .eq("razorpay_order_id", payment.order_id)
+          .select(
+            "id, product_id, email, amount_paise, currency, status, cashfree_payment_id, products(name, slug, category)"
+          )
+          .eq("cashfree_order_id", String(cfOrder.order_id))
           .maybeSingle();
 
         if (orderErr) throw orderErr;
@@ -100,9 +121,17 @@ export function createWebhookHandler({
           return sendJson(res, 200, { ok: true, ignored: "unknown_order" });
         }
 
+        const orderCurrency = String(cfOrder.order_currency || "").toUpperCase();
+        const paymentCurrency = String(payment.payment_currency || orderCurrency).toUpperCase();
+        const paymentAmountPaise = rupeesToPaise(payment.payment_amount);
+        const orderAmountPaise =
+          cfOrder.order_amount !== undefined ? rupeesToPaise(cfOrder.order_amount) : paymentAmountPaise;
+
         if (
-          Number(payment.amount) !== Number(order.amount_paise) ||
-          String(payment.currency || "").toUpperCase() !== order.currency
+          paymentAmountPaise !== Number(order.amount_paise) ||
+          orderAmountPaise !== Number(order.amount_paise) ||
+          paymentCurrency !== order.currency ||
+          (orderCurrency && orderCurrency !== order.currency)
         ) {
           console.error(`[webhook] Amount/currency mismatch for order ${order.id}`);
           return sendJson(res, 200, { ok: true, ignored: "amount_mismatch" });
@@ -116,7 +145,7 @@ export function createWebhookHandler({
           .from("orders")
           .update({
             status: "paid",
-            razorpay_payment_id: payment.id,
+            cashfree_payment_id: String(payment.cf_payment_id),
             paid_at: new Date().toISOString()
           })
           .eq("id", order.id)
@@ -163,38 +192,46 @@ export function createWebhookHandler({
             ]);
           }
         }
-      } else if (eventType === "payment.failed") {
-        const payment = event?.payload?.payment?.entity;
-        if (payment?.order_id) {
+      } else if (
+        eventType === "PAYMENT_FAILED_WEBHOOK" ||
+        eventType === "PAYMENT_USER_DROPPED_WEBHOOK"
+      ) {
+        const orderId = event?.data?.order?.order_id;
+        if (orderId) {
           await supabase
             .from("orders")
             .update({ status: "failed" })
-            .eq("razorpay_order_id", payment.order_id)
+            .eq("cashfree_order_id", String(orderId))
             .eq("status", "created");
         }
-      } else if (
-        eventType === "refund.created" ||
-        eventType === "refund.processed" ||
-        eventType === "payment.refunded"
-      ) {
-        const refundEntity = event?.payload?.refund?.entity;
-        const paymentEntity = event?.payload?.payment?.entity;
-        const paymentId = refundEntity?.payment_id || paymentEntity?.id || null;
-        const razorpayOrderId = paymentEntity?.order_id || null;
+      } else if (eventType === "REFUND_STATUS_WEBHOOK") {
+        const refund = event?.data?.refund;
+        if (!refund) {
+          throw new HttpError(400, "Incomplete REFUND_STATUS_WEBHOOK payload.");
+        }
+
+        // Revoke entitlement ONLY when Cashfree confirms refund completion (SUCCESS).
+        if (String(refund.refund_status || "").toUpperCase() !== "SUCCESS") {
+          return sendJson(res, 200, { ok: true, ignored: "refund_not_confirmed" });
+        }
+
+        const paymentId = refund.cf_payment_id ? String(refund.cf_payment_id) : null;
+        const cashfreeOrderId = refund.order_id ? String(refund.order_id) : null;
 
         let targetOrder = null;
         if (paymentId) {
           const { data } = await supabase
             .from("orders")
             .select("id")
-            .eq("razorpay_payment_id", paymentId)
+            .eq("cashfree_payment_id", paymentId)
             .maybeSingle();
           targetOrder = data;
-        } else if (razorpayOrderId) {
+        }
+        if (!targetOrder && cashfreeOrderId) {
           const { data } = await supabase
             .from("orders")
             .select("id")
-            .eq("razorpay_order_id", razorpayOrderId)
+            .eq("cashfree_order_id", cashfreeOrderId)
             .maybeSingle();
           targetOrder = data;
         }
@@ -224,7 +261,7 @@ export function createWebhookHandler({
       if (insertedEventId && supabase && !(err instanceof HttpError)) {
         await supabase.from("webhook_events").delete().eq("event_id", insertedEventId).catch(() => {});
       }
-      handleRouteError(res, err, "razorpay-webhook");
+      handleRouteError(res, err, "cashfree-webhook");
     }
   };
 }

@@ -1,6 +1,12 @@
-import { getEnv, requireEnvValue } from "./_lib/env.js";
+import {
+  fetchCashfreeOrder,
+  fetchCashfreeOrderPayments,
+  rupeesToPaise
+} from "./_lib/cashfree.js";
 import { sendDownloadEmail } from "./_lib/email.js";
 import { issueEntitlementIfAbsent } from "./_lib/entitlements.js";
+import { getEnv, requireEnvValue } from "./_lib/env.js";
+import { dispatchGa4OrderPurchase } from "./_lib/ga4.js";
 import {
   enforceHttpGuard,
   handleRouteError,
@@ -10,14 +16,22 @@ import {
   sendJson
 } from "./_lib/http.js";
 import { enforceRateLimit } from "./_lib/ratelimit.js";
-import { fetchRazorpayPayment, verifyCheckoutSignature } from "./_lib/razorpay.js";
-import { dispatchGa4OrderPurchase } from "./_lib/ga4.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 import { formatZodError, verifyPaymentSchema } from "./_lib/validation.js";
 
+function pickLatestPayment(payments) {
+  if (!Array.isArray(payments) || payments.length === 0) return null;
+  return [...payments].sort((a, b) => {
+    const tA = new Date(a?.payment_completion_time || a?.payment_time || 0).getTime();
+    const tB = new Date(b?.payment_completion_time || b?.payment_time || 0).getTime();
+    return tB - tA;
+  })[0];
+}
+
 export function createVerifyPaymentHandler({
   getSupabase = getServiceSupabase,
-  razorpayFetchPayment = fetchRazorpayPayment,
+  cashfreeFetchOrder = fetchCashfreeOrder,
+  cashfreeFetchPayments = fetchCashfreeOrderPayments,
   deliverEmail = sendDownloadEmail,
   gaDispatchPurchase = dispatchGa4OrderPurchase
 } = {}) {
@@ -36,32 +50,18 @@ export function createVerifyPaymentHandler({
         throw new HttpError(400, formatZodError(parsed.error));
       }
 
-      const {
-        razorpay_order_id: razorpayOrderId,
-        razorpay_payment_id: razorpayPaymentId,
-        razorpay_signature: razorpaySignature
-      } = parsed.data;
-
+      const { order_id: orderId } = parsed.data;
       const env = getEnv();
-      const keySecret = requireEnvValue(env.razorpayKeySecret, "RAZORPAY_KEY_SECRET");
-
-      const sigValid = verifyCheckoutSignature({
-        orderId: razorpayOrderId,
-        paymentId: razorpayPaymentId,
-        signature: razorpaySignature,
-        keySecret
-      });
-      if (!sigValid) {
-        throw new HttpError(400, "Payment signature verification failed.");
-      }
+      requireEnvValue(env.cashfreeAppId, "CASHFREE_APP_ID");
+      requireEnvValue(env.cashfreeSecretKey, "CASHFREE_SECRET_KEY");
 
       const supabase = getSupabase(env);
       const { data: order, error: orderErr } = await supabase
         .from("orders")
         .select(
-          "id, product_id, email, amount_paise, currency, status, razorpay_payment_id, products(name, slug, category)"
+          "id, product_id, email, amount_paise, currency, status, cashfree_order_id, cashfree_payment_id, products(name, slug, category)"
         )
-        .eq("razorpay_order_id", razorpayOrderId)
+        .eq("cashfree_order_id", orderId)
         .maybeSingle();
 
       if (orderErr) throw orderErr;
@@ -77,30 +77,89 @@ export function createVerifyPaymentHandler({
 
       // Idempotent guard against verify-payment replay attacks or webhook winning first.
       if (order.status === "paid") {
-        if (order.razorpay_payment_id && order.razorpay_payment_id !== razorpayPaymentId) {
-          throw new HttpError(409, "Order is already associated with a different payment.");
-        }
         return sendJson(res, 200, {
           status: "paid",
           order_id: order.id,
-          product_name: order.products?.name || "Digital Playbook",
+          product_name: prod?.name || "Digital Playbook",
           already_processed: true,
           download_token: null,
           email_masked: maskEmail(order.email)
         });
       }
 
-      // Confirm live payment status, amount, currency, and order_id directly from Razorpay API.
-      const payment = await razorpayFetchPayment(razorpayPaymentId, env);
+      // Confirm live order and payment details directly from Cashfree PG API.
+      const [cfOrder, cfPayments] = await Promise.all([
+        cashfreeFetchOrder(order.cashfree_order_id, env),
+        cashfreeFetchPayments(order.cashfree_order_id, env)
+      ]);
+
+      if (!cfOrder || cfOrder.order_id !== order.cashfree_order_id) {
+        throw new HttpError(400, "Order reference mismatch with Cashfree.");
+      }
+
+      const orderCurrency = String(cfOrder.order_currency || "").toUpperCase();
       if (
-        !payment ||
-        payment.id !== razorpayPaymentId ||
-        payment.order_id !== razorpayOrderId ||
-        payment.status !== "captured" ||
-        Number(payment.amount) !== Number(order.amount_paise) ||
-        String(payment.currency || "").toUpperCase() !== order.currency
+        orderCurrency !== order.currency ||
+        rupeesToPaise(cfOrder.order_amount) !== Number(order.amount_paise)
       ) {
+        throw new HttpError(400, "Order amount or currency does not match record.");
+      }
+
+      const payments = Array.isArray(cfPayments) ? cfPayments : [];
+      const successPayments = payments.filter(
+        (p) => String(p?.payment_status || "").toUpperCase() === "SUCCESS"
+      );
+
+      if (String(cfOrder.order_status || "").toUpperCase() !== "PAID" || successPayments.length === 0) {
+        const latest = pickLatestPayment(payments);
+        const latestStatus = String(latest?.payment_status || "").toUpperCase();
+        const cfStatus = String(cfOrder.order_status || "").toUpperCase();
+
+        if (
+          latestStatus === "PENDING" ||
+          (cfStatus === "ACTIVE" && (!latestStatus || latestStatus === "NOT_ATTEMPTED"))
+        ) {
+          return sendJson(res, 200, {
+            status: "pending",
+            order_id: order.id,
+            product_name: prod?.name || "Digital Playbook",
+            already_processed: false,
+            download_token: null,
+            email_masked: maskEmail(order.email)
+          });
+        }
+
+        if (
+          ["FAILED", "CANCELLED", "USER_DROPPED", "VOID"].includes(latestStatus) ||
+          ["EXPIRED", "TERMINATED"].includes(cfStatus)
+        ) {
+          await supabase
+            .from("orders")
+            .update({ status: "failed" })
+            .eq("id", order.id)
+            .eq("status", "created");
+        }
+
+        throw new HttpError(400, "Payment was not completed. You were not charged.");
+      }
+
+      const validPayment = successPayments.find(
+        (p) =>
+          p?.cf_payment_id &&
+          (!p.order_id || p.order_id === order.cashfree_order_id) &&
+          p.is_captured !== false &&
+          String(p.payment_currency || cfOrder.order_currency || "").toUpperCase() === order.currency &&
+          rupeesToPaise(p.payment_amount) === Number(order.amount_paise) &&
+          (p.order_amount === undefined || rupeesToPaise(p.order_amount) === Number(order.amount_paise))
+      );
+
+      if (!validPayment) {
         throw new HttpError(400, "Payment amount, currency, or capture status does not match order.");
+      }
+
+      const cashfreePaymentId = String(validPayment.cf_payment_id);
+      if (order.cashfree_payment_id && order.cashfree_payment_id !== cashfreePaymentId) {
+        throw new HttpError(409, "Order is already associated with a different payment.");
       }
 
       // Atomic conditional transition so concurrent verify/webhook cannot double-issue tokens.
@@ -108,7 +167,7 @@ export function createVerifyPaymentHandler({
         .from("orders")
         .update({
           status: "paid",
-          razorpay_payment_id: razorpayPaymentId,
+          cashfree_payment_id: cashfreePaymentId,
           paid_at: new Date().toISOString()
         })
         .eq("id", order.id)
@@ -127,7 +186,7 @@ export function createVerifyPaymentHandler({
         return sendJson(res, 200, {
           status: "paid",
           order_id: order.id,
-          product_name: order.products?.name || "Digital Playbook",
+          product_name: prod?.name || "Digital Playbook",
           already_processed: true,
           download_token: null,
           email_masked: maskEmail(order.email)
@@ -145,7 +204,7 @@ export function createVerifyPaymentHandler({
         return sendJson(res, 200, {
           status: "paid",
           order_id: order.id,
-          product_name: order.products?.name || "Digital Playbook",
+          product_name: prod?.name || "Digital Playbook",
           already_processed: true,
           download_token: null,
           email_masked: maskEmail(order.email)

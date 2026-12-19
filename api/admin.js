@@ -167,7 +167,7 @@ export function createAdminHandler({
             supabase
               .from("orders")
               .select(
-                "id, product_id, email, razorpay_order_id, razorpay_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
+                "id, product_id, email, cashfree_order_id, cashfree_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
               )
               .order("created_at", { ascending: false })
               .limit(100),
@@ -198,7 +198,7 @@ export function createAdminHandler({
           let query = supabase
             .from("orders")
             .select(
-              "id, product_id, email, razorpay_order_id, razorpay_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
+              "id, product_id, email, cashfree_order_id, cashfree_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
             )
             .order("created_at", { ascending: false })
             .limit(100);

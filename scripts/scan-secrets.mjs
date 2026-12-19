@@ -6,8 +6,8 @@ const distDir = path.join(root, "dist");
 
 const FORBIDDEN_SECRET_LITERALS = [
   "SUPABASE_SERVICE_ROLE_KEY",
-  "RAZORPAY_KEY_SECRET",
-  "RAZORPAY_WEBHOOK_SECRET",
+  "CASHFREE_APP_ID",
+  "CASHFREE_SECRET_KEY",
   "TURNSTILE_SECRET_KEY",
   "GA_API_SECRET",
   "UPSTASH_REDIS_REST_TOKEN",
@@ -16,7 +16,8 @@ const FORBIDDEN_SECRET_LITERALS = [
 ];
 
 const FORBIDDEN_KEY_PATTERNS = [
-  /rzp_live_[A-Za-z0-9]{10,}/,
+  /cfsk_ma_prod_[A-Za-z0-9_-]{10,}/,
+  /cfsk_ma_test_[A-Za-z0-9_-]{10,}/,
   /re_[A-Za-z0-9_]{16,}/,
   /whsec_[A-Za-z0-9]{12,}/,
   /"role"\s*:\s*"service_role"/,

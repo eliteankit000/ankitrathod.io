@@ -1,6 +1,6 @@
 # Ankit Rathod — Digital Playbooks Storefront
 
-Production-ready digital storefront built on **Vercel** (static HTML/CSS/JS + Node.js serverless `/api`), **Supabase** (Postgres, Auth with mandatory TOTP MFA, private Storage, RLS), and **Razorpay** (INR payments with server-side signature & webhook verification).
+Production-ready digital storefront built on **Vercel** (static HTML/CSS/JS + Node.js serverless `/api`), **Supabase** (Postgres, Auth with mandatory TOTP MFA, private Storage, RLS), and **Cashfree Payments** (INR payments with server-side PG verification & webhook verification).
 
 ---
 
@@ -11,7 +11,7 @@ Production-ready digital storefront built on **Vercel** (static HTML/CSS/JS + No
 ├── success.html                # Order confirmation & immediate download screen
 ├── download.html               # Token-hash download helper page
 ├── 404.html                    # Custom editorial 404 page
-├── privacy.html                # Draft Privacy Policy (India / Razorpay review)
+├── privacy.html                # Draft Privacy Policy (India / Cashfree review)
 ├── terms.html                  # Draft Terms & Conditions
 ├── refund-policy.html          # Draft Refund & Cancellation Policy
 ├── delivery-policy.html        # Draft Digital Delivery Policy
@@ -23,12 +23,12 @@ Production-ready digital storefront built on **Vercel** (static HTML/CSS/JS + No
 │   ├── assets/                 # main.css, store.js, success.js, download.js, SVGs
 │   └── vendor/                 # Self-hosted pinned supabase-js UMD bundle (built)
 ├── api/
-│   ├── _lib/                   # Shared server-only security, DB, Razorpay, email helpers
+│   ├── _lib/                   # Shared server-only security, DB, Cashfree, email helpers
 │   ├── config.js               # Safe public config endpoint
 │   ├── products.js             # Cached public published catalog endpoint
-│   ├── create-order.js         # Server-priced Razorpay order creation
-│   ├── verify-payment.js       # Timing-safe HMAC + live Razorpay capture check
-│   ├── razorpay-webhook.js     # Raw-body verified webhook (source of truth)
+│   ├── create-order.js         # Server-priced Cashfree order creation
+│   ├── verify-payment.js       # Server-side Cashfree PG order & payment verification
+│   ├── cashfree-webhook.js     # Raw-body verified webhook (source of truth)
 │   ├── claim-free.js           # Turnstile-protected free guide entitlement
 │   ├── subscribe.js            # Turnstile-protected newsletter signup
 │   ├── download.js             # Atomic token claim + 60s Storage signed URL redirect
@@ -69,9 +69,10 @@ Configure all of these in **Vercel → Project Settings → Environment Variable
 | `SUPABASE_URL` | Public (via `/api/config`) | `https://iqoixboqgjsesjzuojlf.supabase.co` |
 | `SUPABASE_ANON_KEY` | Public (via `/api/config`) | Supabase project `anon` / publishable key |
 | `SUPABASE_SERVICE_ROLE_KEY` | **Server-only Secret** | Supabase `service_role` key (bypasses RLS inside `/api` only) |
-| `RAZORPAY_KEY_ID` | Public (via `/api/config`) | Razorpay Key ID (`rzp_test_...` for testing, `rzp_live_...` for production) |
-| `RAZORPAY_KEY_SECRET` | **Server-only Secret** | Razorpay Key Secret |
-| `RAZORPAY_WEBHOOK_SECRET` | **Server-only Secret** | Webhook secret created in Razorpay Dashboard |
+| `CASHFREE_ENV` | Public (`cashfreeMode` via `/api/config`) | Cashfree environment: `sandbox` or `production` (defaults to `sandbox`) |
+| `CASHFREE_API_VERSION` | Server | Cashfree PG API version (`2025-01-01`) |
+| `CASHFREE_APP_ID` | **Server-only Secret** | Cashfree App ID / Client ID |
+| `CASHFREE_SECRET_KEY` | **Server-only Secret** | Cashfree Secret Key (API auth + webhook verification) |
 | `TURNSTILE_SITE_KEY` | Public (via `/api/config`) | Cloudflare Turnstile widget site key |
 | `TURNSTILE_SECRET_KEY` | **Server-only Secret** | Cloudflare Turnstile server secret key |
 | `UPSTASH_REDIS_REST_URL` | **Server-only** | Upstash Redis REST URL for distributed rate limiting |
@@ -141,22 +142,22 @@ In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded a
 
 ---
 
-## 4. Razorpay Setup (Test Mode First)
+## 4. Cashfree Setup (Sandbox First)
 
-1. Log in to **Razorpay Dashboard** and switch to **Test Mode**.
-2. Go to **Account & Settings → API Keys → Generate Test Key**:
-   - Copy `Key ID` (`rzp_test_...`) → `RAZORPAY_KEY_ID`.
-   - Copy `Key Secret` → `RAZORPAY_KEY_SECRET`.
-3. Go to **Account & Settings → Webhooks → Add New Webhook**:
-   - **Webhook URL:** `https://<your-domain>/api/razorpay-webhook`
-   - **Secret:** Generate a strong secret (`openssl rand -hex 24`) → set identical value in `RAZORPAY_WEBHOOK_SECRET`.
-   - **Active Events (select all 5):**
-     - `payment.captured`
-     - `payment.failed`
-     - `refund.created`
-     - `refund.processed`
-     - `payment.refunded`
-4. Test checkout, checkout cancellation, failed payment, duplicate webhook, and refund revocation in Test Mode before switching to Live Mode.
+1. Log in to **Cashfree Merchant Dashboard** and start in **Sandbox / Test Mode**.
+2. Go to **Payment Gateway → Developers → API Keys**:
+   - Copy `App ID` (`x-client-id`) → `CASHFREE_APP_ID`.
+   - Copy `Secret Key` (`x-client-secret`) → `CASHFREE_SECRET_KEY`.
+   - Set `CASHFREE_ENV=sandbox` and `CASHFREE_API_VERSION=2025-01-01`.
+3. Go to **Payment Gateway → Developers → Webhooks**:
+   - **Webhook URL:** `https://<your-domain>/api/cashfree-webhook`
+   - **Webhook Version:** `2025-01-01` (or match `CASHFREE_API_VERSION`)
+   - **Active Events:**
+     - `PAYMENT_SUCCESS_WEBHOOK`
+     - `PAYMENT_FAILED_WEBHOOK`
+     - `PAYMENT_USER_DROPPED_WEBHOOK`
+     - `REFUND_STATUS_WEBHOOK`
+4. Test checkout, checkout cancellation, failed/pending payment, duplicate webhook, and confirmed refund revocation in Sandbox before switching to Production.
 
 ---
 
@@ -181,9 +182,11 @@ In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded a
 ## 7. Go-Live Checklist
 
 - [ ] Replace all `[BUSINESS LEGAL NAME]`, `[REGISTERED BUSINESS ADDRESS]`, `[SUPPORT EMAIL]`, and `[GSTIN]` placeholders in `privacy.html`, `terms.html`, `refund-policy.html`, `delivery-policy.html`, and `contact.html`, and review them carefully.
-- [ ] Complete Razorpay KYC using your live domain and compliance URLs.
-- [ ] Switch `RAZORPAY_KEY_ID` (`rzp_live_...`) and `RAZORPAY_KEY_SECRET` to **Live Mode** keys in Vercel.
-- [ ] Create the **Live Mode** Razorpay webhook pointing to `https://<your-domain>/api/razorpay-webhook` with the 5 events and update `RAZORPAY_WEBHOOK_SECRET`.
+- [ ] Complete Cashfree KYC using your live domain and compliance URLs.
+- [ ] Apply `supabase/migrations/202612190002_cashfree_orders.sql` in Supabase SQL Editor / CLI.
+- [ ] Set `CASHFREE_ENV=production` along with Production `CASHFREE_APP_ID` and `CASHFREE_SECRET_KEY` in Vercel.
+- [ ] Configure the **Production** Cashfree webhook pointing to `https://<your-domain>/api/cashfree-webhook`.
+- [ ] Remove legacy `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` variables in Vercel once verified.
 - [ ] Confirm `SUPABASE_URL`, `SITE_URL`, `ALLOWED_ORIGINS`, `UPSTASH_REDIS_*`, `TURNSTILE_*`, and `RESEND_*` are set for Production.
 - [ ] Confirm at least one published product has a verified `.pdf`/`.zip` uploaded via `/admin`.
-- [ ] Execute one real small purchase (e.g. a ₹10 test item or temporary ₹10 price) end-to-end: checkout → confirmation page → email receipt → download file → refund in Razorpay Dashboard → verify token is revoked.
+- [ ] Execute one real small purchase (e.g. a ₹10 test item or temporary ₹10 price) end-to-end: checkout → confirmation page → email receipt → download file → refund in Cashfree Dashboard → verify token is revoked.

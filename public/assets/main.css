@@ -100,7 +100,7 @@ summary:after{content:"+";font:300 26px/1 var(--sans);color:var(--mute);transiti
 details[open] summary:after{transform:rotate(45deg)}
 details p{padding:0 40px 28px 0;color:var(--mute)}
 form{display:flex;gap:12px;flex-wrap:wrap}
-input[type=email]{flex:1 1 240px;min-width:0;height:52px;padding:0 18px;border:1px solid #817B70;background:var(--bg);font:400 16px var(--sans);color:var(--ink);border-radius:0}
+input[type=email],input[type=tel]{flex:1 1 240px;min-width:0;height:52px;padding:0 18px;border:1px solid #817B70;background:var(--bg);font:400 16px var(--sans);color:var(--ink);border-radius:0}
 input[aria-invalid=true]{border-color:#9B2C1F;border-width:2px}
 .status{font-size:14px;min-height:24px;margin-top:12px}.status.err{color:#8A2418}
 footer{background:var(--ink);color:var(--bg);padding:80px 0 36px}
@@ -123,7 +123,7 @@ dialog h2{font-size:32px;margin-bottom:20px}dialog p{margin-bottom:16px;font-siz
 .ink-text{color:var(--ink)}
 .sm-note{font-size:13px}
 .modal-form{display:grid;gap:16px;margin-top:16px}
-.modal-form input[type=email]{width:100%;flex:none}
+.modal-form input[type=email],.modal-form input[type=tel]{width:100%;flex:none}
 .modal-actions{display:flex;gap:12px;flex-wrap:wrap;margin-top:8px}
 .modal-header{display:flex;justify-content:space-between;align-items:flex-start;gap:16px}
 .modal-close{background:none;border:1px solid var(--line);min-width:40px;min-height:40px;font:600 16px var(--sans);cursor:pointer;color:var(--ink)}
@@ -169,7 +169,7 @@ dialog h2{font-size:32px;margin-bottom:20px}dialog p{margin-bottom:16px;font-siz
  .actions .btn,.buy .btn,.stack>.btn,form .btn,.modal-actions .btn{width:100%}
  .steps li{grid-template-columns:52px 1fr;gap:8px 16px}
  .steps p{grid-column:2}
- form{flex-direction:column}input[type=email]{flex:none;width:100%}
+ form{flex-direction:column}input[type=email],input[type=tel]{flex:none;width:100%}
  section{padding:72px 0}.head{margin-bottom:44px}
  .logo{font-size:17px}.logo small{font-size:8.5px;letter-spacing:.14em}
  .consent-bar{flex-direction:column;align-items:stretch;padding:16px}

@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import { createCashfreeOrder, getCashfreeMode } from "./_lib/cashfree.js";
 import { getEnv, requireEnvValue } from "./_lib/env.js";
+import { insertOrderSafe } from "./_lib/ga4.js";
 import {
   enforceHttpGuard,
   handleRouteError,
@@ -8,14 +10,17 @@ import {
   sendJson
 } from "./_lib/http.js";
 import { enforceRateLimit } from "./_lib/ratelimit.js";
-import { createRazorpayOrder } from "./_lib/razorpay.js";
-import { insertOrderSafe } from "./_lib/ga4.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 import { createOrderSchema, formatZodError } from "./_lib/validation.js";
 
+function resolveSafeHttpsBaseUrl(req, env) {
+  const candidate = env.siteUrl || (req.headers?.host ? `https://${req.headers.host}` : "");
+  return /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(candidate) ? candidate : "";
+}
+
 export function createCreateOrderHandler({
   getSupabase = getServiceSupabase,
-  razorpayCreateOrder = createRazorpayOrder
+  cashfreeCreateOrder = createCashfreeOrder
 } = {}) {
   return async function handler(req, res) {
     try {
@@ -32,9 +37,10 @@ export function createCreateOrderHandler({
         throw new HttpError(400, formatZodError(parsed.error));
       }
 
-      const { product_id: productId, email, analytics } = parsed.data;
+      const { product_id: productId, email, phone, analytics } = parsed.data;
       const env = getEnv();
-      const keyId = requireEnvValue(env.razorpayKeyId, "RAZORPAY_KEY_ID");
+      requireEnvValue(env.cashfreeAppId, "CASHFREE_APP_ID");
+      requireEnvValue(env.cashfreeSecretKey, "CASHFREE_SECRET_KEY");
       const supabase = getSupabase(env);
 
       // Authoritative lookup from database: never trust client-supplied prices.
@@ -64,12 +70,23 @@ export function createCreateOrderHandler({
       }
 
       const internalOrderId = crypto.randomUUID();
-      const rzpOrder = await razorpayCreateOrder(
+      const customerId = `cust_${crypto.createHash("sha256").update(email).digest("hex").slice(0, 24)}`;
+      const safeHttpsBase = resolveSafeHttpsBaseUrl(req, env);
+      const returnUrl = safeHttpsBase ? `${safeHttpsBase}/success?order_id={order_id}` : undefined;
+      const notifyUrl = safeHttpsBase ? `${safeHttpsBase}/api/cashfree-webhook` : undefined;
+
+      const cfOrder = await cashfreeCreateOrder(
         {
+          orderId: internalOrderId,
           amountPaise: product.price_paise,
           currency: product.currency || "INR",
-          receipt: internalOrderId.replace(/-/g, "").slice(0, 32),
-          notes: {
+          customerId,
+          customerEmail: email,
+          customerPhone: phone || "9999999999",
+          returnUrl,
+          notifyUrl,
+          orderNote: product.name,
+          orderTags: {
             internal_order_id: internalOrderId,
             product_id: product.id
           }
@@ -77,13 +94,15 @@ export function createCreateOrderHandler({
         env
       );
 
+      const cashfreeOrderId = String(cfOrder.order_id || internalOrderId);
+
       const { error: insertErr } = await insertOrderSafe({
         supabase,
         coreOrder: {
           id: internalOrderId,
           product_id: product.id,
           email,
-          razorpay_order_id: rzpOrder.id,
+          cashfree_order_id: cashfreeOrderId,
           amount_paise: product.price_paise,
           currency: product.currency || "INR",
           status: "created"
@@ -97,10 +116,12 @@ export function createCreateOrderHandler({
 
       sendJson(res, 201, {
         order_id: internalOrderId,
-        razorpay_order_id: rzpOrder.id,
+        cashfree_order_id: cashfreeOrderId,
+        cf_order_id: cfOrder.cf_order_id ? String(cfOrder.cf_order_id) : null,
+        payment_session_id: cfOrder.payment_session_id,
+        cashfree_mode: getCashfreeMode(env),
         amount_paise: product.price_paise,
         currency: product.currency || "INR",
-        key_id: keyId,
         product_name: product.name
       });
     } catch (err) {

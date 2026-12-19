@@ -224,7 +224,7 @@ export async function dispatchGa4OrderPurchase({
         transaction_id: orderId,
         currency: String(currency || "INR").toUpperCase(),
         value: Number((Number(amountPaise) / 100).toFixed(2)),
-        payment_type: "razorpay",
+        payment_type: "cashfree",
         items: [
           buildGa4OrderItem({
             slug: product?.slug,

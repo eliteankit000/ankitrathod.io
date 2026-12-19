@@ -8,7 +8,7 @@ import { Readable } from "node:stream";
 import { createProductsHandler } from "../api/products.js";
 import { createCreateOrderHandler } from "../api/create-order.js";
 import { createVerifyPaymentHandler } from "../api/verify-payment.js";
-import { createWebhookHandler } from "../api/razorpay-webhook.js";
+import { createWebhookHandler } from "../api/cashfree-webhook.js";
 import { createClaimFreeHandler } from "../api/claim-free.js";
 import { createSubscribeHandler } from "../api/subscribe.js";
 import { createDownloadHandler } from "../api/download.js";
@@ -22,6 +22,15 @@ import {
   insertOrderSafe
 } from "../api/_lib/ga4.js";
 import { __resetMemoryRateLimitForTests } from "../api/_lib/ratelimit.js";
+import {
+  createCashfreeOrder,
+  fetchCashfreeOrder,
+  fetchCashfreeOrderPayments,
+  getCashfreeBaseUrl,
+  getCashfreeMode,
+  verifyCashfreeWebhookSignature
+} from "../api/_lib/cashfree.js";
+import { getEnv } from "../api/_lib/env.js";
 import { hashToken } from "../api/_lib/entitlements.js";
 import { verifyTurnstileToken } from "../api/_lib/turnstile.js";
 import { requireAdminSession } from "../api/_lib/supabase.js";
@@ -33,9 +42,10 @@ function resetTestEnv() {
   process.env.SUPABASE_URL = "https://iqoixboqgjsesjzuojlf.supabase.co";
   process.env.SUPABASE_ANON_KEY = "test-anon-key";
   process.env.SUPABASE_SERVICE_ROLE_KEY = "test-service-role-key";
-  process.env.RAZORPAY_KEY_ID = "rzp_test_1234567890";
-  process.env.RAZORPAY_KEY_SECRET = "rzp_test_secret_abc";
-  process.env.RAZORPAY_WEBHOOK_SECRET = "whsec_test_xyz";
+  process.env.CASHFREE_ENV = "sandbox";
+  process.env.CASHFREE_API_VERSION = "2025-01-01";
+  process.env.CASHFREE_APP_ID = "cf_test_app_123456";
+  process.env.CASHFREE_SECRET_KEY = "cf_test_secret_xyz_123456";
   process.env.TURNSTILE_SITE_KEY = "1x00000000000000000000AA";
   process.env.TURNSTILE_SECRET_KEY = "1x0000000000000000000000000000000AA";
   process.env.IP_HASH_SECRET = "test-ip-hash-secret-64-chars-long";
@@ -273,7 +283,7 @@ function createMockSupabase() {
           if (table === "entitlements" && rows.some((r) => r.order_id === item.order_id)) {
             return { data: null, error: { code: "23505", message: "duplicate order_id entitlement" } };
           }
-          if (table === "orders" && item.razorpay_payment_id && rows.some((r) => r.razorpay_payment_id === item.razorpay_payment_id)) {
+          if (table === "orders" && item.cashfree_payment_id && rows.some((r) => r.cashfree_payment_id === item.cashfree_payment_id)) {
             return { data: null, error: { code: "23505", message: "duplicate payment_id" } };
           }
           const newRow = {
@@ -313,8 +323,8 @@ function createMockSupabase() {
         for (const r of matched) {
           if (
             table === "orders" &&
-            state.payload.razorpay_payment_id &&
-            rows.some((other) => other.id !== r.id && other.razorpay_payment_id === state.payload.razorpay_payment_id)
+            state.payload.cashfree_payment_id &&
+            rows.some((other) => other.id !== r.id && other.cashfree_payment_id === state.payload.cashfree_payment_id)
           ) {
             return { data: null, error: { code: "23505", message: "duplicate payment_id" } };
           }
@@ -456,16 +466,29 @@ test("Public products endpoint exposes ONLY published products and never exposes
   }
 });
 
-test("Full paid Razorpay flow: create-order ignores tampered price, verify-payment confirms live amount, download enforces limit & hash-only token", async () => {
+function signCashfreeWebhook(rawBodyBuffer, timestamp, secret = process.env.CASHFREE_SECRET_KEY) {
+  return crypto
+    .createHmac("sha256", secret)
+    .update(`${timestamp}${rawBodyBuffer.toString("utf8")}`, "utf8")
+    .digest("base64");
+}
+
+test("Full paid Cashfree flow: create-order ignores tampered price, verify-payment confirms live amount, download enforces limit & hash-only token", async () => {
   const mockDb = createMockSupabase();
-  let capturedOrderAmount = null;
+  let capturedOrderAmountPaise = null;
+  let capturedPhone = null;
 
   const createOrder = createCreateOrderHandler({
     getSupabase: () => mockDb,
-    razorpayCreateOrder: async ({ amountPaise, currency }) => {
-      capturedOrderAmount = amountPaise;
+    cashfreeCreateOrder: async ({ orderId, amountPaise, currency, customerPhone }) => {
+      capturedOrderAmountPaise = amountPaise;
+      capturedPhone = customerPhone;
       assert.equal(currency, "INR");
-      return { id: "order_rzp_001" };
+      return {
+        order_id: orderId,
+        cf_order_id: "cf_ord_001",
+        payment_session_id: "session_cf_test_001"
+      };
     }
   });
 
@@ -478,6 +501,7 @@ test("Full paid Razorpay flow: create-order ignores tampered price, verify-payme
       body: {
         product_id: "22222222-2222-4222-8222-222222222222",
         email: "Buyer@Example.com",
+        phone: "+91 98765 43210",
         price_paise: 1,
         amount: 1
       }
@@ -485,27 +509,36 @@ test("Full paid Razorpay flow: create-order ignores tampered price, verify-payme
     res1
   );
   assert.equal(res1.statusCode, 201);
-  assert.equal(capturedOrderAmount, 49900);
+  assert.equal(capturedOrderAmountPaise, 49900);
+  assert.equal(capturedPhone, "+919876543210");
   const orderOut = res1.json();
   assert.equal(orderOut.amount_paise, 49900);
+  assert.equal(orderOut.payment_session_id, "session_cf_test_001");
+  assert.equal(orderOut.cashfree_mode, "sandbox");
   assert.equal(mockDb.db.orders[0].email, "buyer@example.com");
+  assert.equal(mockDb.db.orders[0].cashfree_order_id, orderOut.order_id);
 
-  // 2. Verify payment with valid HMAC signature and captured Razorpay payment
-  const rzpPaymentId = "pay_rzp_001";
-  const validSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-    .update(`order_rzp_001|${rzpPaymentId}`)
-    .digest("hex");
-
+  // 2. Verify payment directly via Cashfree PG order + payments APIs
+  const cfPaymentId = "500123456";
   const verifyPayment = createVerifyPaymentHandler({
     getSupabase: () => mockDb,
-    razorpayFetchPayment: async () => ({
-      id: rzpPaymentId,
-      order_id: "order_rzp_001",
-      status: "captured",
-      amount: 49900,
-      currency: "INR"
+    cashfreeFetchOrder: async () => ({
+      order_id: orderOut.cashfree_order_id,
+      order_status: "PAID",
+      order_amount: 499.0,
+      order_currency: "INR"
     }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: cfPaymentId,
+        order_id: orderOut.cashfree_order_id,
+        payment_status: "SUCCESS",
+        payment_amount: 499.0,
+        order_amount: 499.0,
+        payment_currency: "INR",
+        is_captured: true
+      }
+    ],
     deliverEmail: async () => ({ sent: true })
   });
 
@@ -515,9 +548,7 @@ test("Full paid Razorpay flow: create-order ignores tampered price, verify-payme
       method: "POST",
       headers: { "content-type": "application/json" },
       body: {
-        razorpay_order_id: "order_rzp_001",
-        razorpay_payment_id: rzpPaymentId,
-        razorpay_signature: validSig
+        order_id: orderOut.order_id
       }
     }),
     res2
@@ -526,6 +557,7 @@ test("Full paid Razorpay flow: create-order ignores tampered price, verify-payme
   const verified = res2.json();
   assert.equal(verified.status, "paid");
   assert.ok(verified.download_token);
+  assert.equal(mockDb.db.orders[0].cashfree_payment_id, cfPaymentId);
 
   // Raw token MUST NEVER be stored in DB — only SHA-256 hash
   assert.equal(mockDb.db.entitlements.length, 1);
@@ -539,9 +571,7 @@ test("Full paid Razorpay flow: create-order ignores tampered price, verify-payme
       method: "POST",
       headers: { "content-type": "application/json" },
       body: {
-        razorpay_order_id: "order_rzp_001",
-        razorpay_payment_id: rzpPaymentId,
-        razorpay_signature: validSig
+        order_id: orderOut.order_id
       }
     }),
     resReplay
@@ -584,88 +614,163 @@ test("Full paid Razorpay flow: create-order ignores tampered price, verify-payme
   assert.equal(exhaustedRes.bodyText, badTokenRes.bodyText);
 });
 
-test("Verify-payment rejects tampered Razorpay amount", async () => {
+test("Verify-payment rejects tampered Cashfree amount, handles pending and failed payments safely", async () => {
   const mockDb = createMockSupabase();
   mockDb.db.orders.push({
     id: "ord-tamper-1",
     product_id: "22222222-2222-4222-8222-222222222222",
     email: "attacker@example.com",
-    razorpay_order_id: "order_rzp_tamper",
+    cashfree_order_id: "order_cf_tamper",
     amount_paise: 49900,
     currency: "INR",
     status: "created"
   });
 
-  const sig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-    .update("order_rzp_tamper|pay_tamper")
-    .digest("hex");
-
-  const handler = createVerifyPaymentHandler({
+  // 1. Amount mismatch (1.00 INR instead of 499.00 INR) -> 400, zero entitlements
+  const tamperHandler = createVerifyPaymentHandler({
     getSupabase: () => mockDb,
-    razorpayFetchPayment: async () => ({
-      id: "pay_tamper",
-      order_id: "order_rzp_tamper",
-      status: "captured",
-      amount: 100, // tampered 1 rupee instead of 499 rupees!
-      currency: "INR"
-    })
+    cashfreeFetchOrder: async () => ({
+      order_id: "order_cf_tamper",
+      order_status: "PAID",
+      order_amount: 499.0,
+      order_currency: "INR"
+    }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: "pay_tamper",
+        order_id: "order_cf_tamper",
+        payment_status: "SUCCESS",
+        payment_amount: 1.0,
+        order_amount: 1.0,
+        payment_currency: "INR"
+      }
+    ]
   });
 
-  const res = makeRes();
-  await handler(
+  const tamperRes = makeRes();
+  await tamperHandler(
     makeReq({
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: {
-        razorpay_order_id: "order_rzp_tamper",
-        razorpay_payment_id: "pay_tamper",
-        razorpay_signature: sig
-      }
+      body: { order_id: "order_cf_tamper" }
     }),
-    res
+    tamperRes
   );
-  assert.equal(res.statusCode, 400);
+  assert.equal(tamperRes.statusCode, 400);
   assert.equal(mockDb.db.orders[0].status, "created");
+  assert.equal(mockDb.db.entitlements.length, 0);
+
+  // 2. Pending payment -> 200 status=pending, zero entitlements
+  const pendingHandler = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    cashfreeFetchOrder: async () => ({
+      order_id: "order_cf_tamper",
+      order_status: "ACTIVE",
+      order_amount: 499.0,
+      order_currency: "INR"
+    }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: "pay_pending",
+        order_id: "order_cf_tamper",
+        payment_status: "PENDING",
+        payment_amount: 499.0,
+        payment_currency: "INR"
+      }
+    ]
+  });
+
+  const pendingRes = makeRes();
+  await pendingHandler(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: "order_cf_tamper" }
+    }),
+    pendingRes
+  );
+  assert.equal(pendingRes.statusCode, 200);
+  assert.equal(pendingRes.json().status, "pending");
+  assert.equal(pendingRes.json().download_token, null);
+  assert.equal(mockDb.db.orders[0].status, "created");
+  assert.equal(mockDb.db.entitlements.length, 0);
+
+  // 3. Failed payment -> 400, order marked failed, zero entitlements
+  const failedHandler = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    cashfreeFetchOrder: async () => ({
+      order_id: "order_cf_tamper",
+      order_status: "ACTIVE",
+      order_amount: 499.0,
+      order_currency: "INR"
+    }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: "pay_failed",
+        order_id: "order_cf_tamper",
+        payment_status: "FAILED",
+        payment_amount: 499.0,
+        payment_currency: "INR"
+      }
+    ]
+  });
+
+  const failRes = makeRes();
+  await failedHandler(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: "order_cf_tamper" }
+    }),
+    failRes
+  );
+  assert.equal(failRes.statusCode, 400);
+  assert.equal(mockDb.db.orders[0].status, "failed");
   assert.equal(mockDb.db.entitlements.length, 0);
 });
 
-test("Webhook rejects forged signature, deduplicates duplicates, handles captured + failed + refund revocation", async () => {
+test("Cashfree webhook rejects forged/stale signatures, deduplicates duplicates, handles success + failed + confirmed-only refund revocation", async () => {
   const mockDb = createMockSupabase();
   mockDb.db.orders.push({
     id: "ord-wh-1",
     product_id: "22222222-2222-4222-8222-222222222222",
     email: "customer@example.com",
-    razorpay_order_id: "order_wh_1",
+    cashfree_order_id: "order_cf_wh_1",
     amount_paise: 49900,
     currency: "INR",
     status: "created"
   });
 
   let emailCount = 0;
+  const nowTs = String(Date.now());
   const webhook = createWebhookHandler({
     getSupabase: () => mockDb,
     deliverEmail: async () => {
       emailCount += 1;
       return { sent: true };
-    }
+    },
+    nowMs: () => Number(nowTs)
   });
 
-  const capturedPayload = Buffer.from(
+  const successPayload = Buffer.from(
     JSON.stringify({
-      event: "payment.captured",
-      payload: {
+      type: "PAYMENT_SUCCESS_WEBHOOK",
+      event_time: "2026-12-19T12:00:00+05:30",
+      data: {
+        order: {
+          order_id: "order_cf_wh_1",
+          order_amount: 499.0,
+          order_currency: "INR"
+        },
         payment: {
-          entity: {
-            id: "pay_wh_1",
-            order_id: "order_wh_1",
-            amount: 49900,
-            currency: "INR",
-            status: "captured"
-          }
+          cf_payment_id: "900112233",
+          payment_status: "SUCCESS",
+          payment_amount: 499.0,
+          payment_currency: "INR"
         }
       }
-    })
+    }),
+    "utf8"
   );
 
   // 1. Forged signature rejected with 401
@@ -673,40 +778,67 @@ test("Webhook rejects forged signature, deduplicates duplicates, handles capture
   await webhook(
     makeReq({
       method: "POST",
-      headers: { "x-razorpay-signature": "0".repeat(64), "x-razorpay-event-id": "evt_1" },
-      rawBody: capturedPayload
+      headers: {
+        "x-webhook-signature": Buffer.alloc(32, 0).toString("base64"),
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_evt_1"
+      },
+      rawBody: successPayload
     }),
     forgedRes
   );
   assert.equal(forgedRes.statusCode, 401);
 
-  // 2. Valid signature captures payment and creates 1 entitlement
-  const validSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
-    .update(capturedPayload)
-    .digest("hex");
+  // 2. Stale timestamp replay (>5m) rejected with 401
+  const staleTs = String(Number(nowTs) - 10 * 60 * 1000);
+  const staleSig = signCashfreeWebhook(successPayload, staleTs);
+  const staleRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": staleSig,
+        "x-webhook-timestamp": staleTs,
+        "x-idempotency-key": "idem_evt_stale"
+      },
+      rawBody: successPayload
+    }),
+    staleRes
+  );
+  assert.equal(staleRes.statusCode, 401);
 
+  // 3. Valid signature captures payment and creates 1 entitlement
+  const validSig = signCashfreeWebhook(successPayload, nowTs);
   const okRes = makeRes();
   await webhook(
     makeReq({
       method: "POST",
-      headers: { "x-razorpay-signature": validSig, "x-razorpay-event-id": "evt_1" },
-      rawBody: capturedPayload
+      headers: {
+        "x-webhook-signature": validSig,
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_evt_1"
+      },
+      rawBody: successPayload
     }),
     okRes
   );
   assert.equal(okRes.statusCode, 200);
   assert.equal(mockDb.db.orders[0].status, "paid");
+  assert.equal(mockDb.db.orders[0].cashfree_payment_id, "900112233");
   assert.equal(mockDb.db.entitlements.length, 1);
   assert.equal(emailCount, 1);
 
-  // 3. Duplicate webhook event_id is idempotent
+  // 4. Duplicate webhook idempotency key is idempotent
   const dupRes = makeRes();
   await webhook(
     makeReq({
       method: "POST",
-      headers: { "x-razorpay-signature": validSig, "x-razorpay-event-id": "evt_1" },
-      rawBody: capturedPayload
+      headers: {
+        "x-webhook-signature": validSig,
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_evt_1"
+      },
+      rawBody: successPayload
     }),
     dupRes
   );
@@ -714,25 +846,62 @@ test("Webhook rejects forged signature, deduplicates duplicates, handles capture
   assert.equal(dupRes.json().duplicate, true);
   assert.equal(emailCount, 1);
 
-  // 4. Refund event revokes entitlement and marks order refunded
+  // 5. Pending refund webhook does NOT revoke entitlement
+  const pendingRefundPayload = Buffer.from(
+    JSON.stringify({
+      type: "REFUND_STATUS_WEBHOOK",
+      data: {
+        refund: {
+          cf_refund_id: 111,
+          cf_payment_id: "900112233",
+          order_id: "order_cf_wh_1",
+          refund_status: "PENDING"
+        }
+      }
+    }),
+    "utf8"
+  );
+  const pendingRefundRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(pendingRefundPayload, nowTs),
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_refund_pending"
+      },
+      rawBody: pendingRefundPayload
+    }),
+    pendingRefundRes
+  );
+  assert.equal(pendingRefundRes.statusCode, 200);
+  assert.equal(mockDb.db.orders[0].status, "paid");
+  assert.equal(mockDb.db.entitlements[0].revoked, false);
+
+  // 6. Confirmed SUCCESS refund event revokes entitlement and marks order refunded
   const refundPayload = Buffer.from(
     JSON.stringify({
-      event: "refund.processed",
-      payload: {
-        refund: { entity: { id: "rfnd_1", payment_id: "pay_wh_1" } }
+      type: "REFUND_STATUS_WEBHOOK",
+      data: {
+        refund: {
+          cf_refund_id: 112,
+          cf_payment_id: "900112233",
+          order_id: "order_cf_wh_1",
+          refund_status: "SUCCESS"
+        }
       }
-    })
+    }),
+    "utf8"
   );
-  const refundSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
-    .update(refundPayload)
-    .digest("hex");
-
   const refRes = makeRes();
   await webhook(
     makeReq({
       method: "POST",
-      headers: { "x-razorpay-signature": refundSig, "x-razorpay-event-id": "evt_refund_1" },
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(refundPayload, nowTs),
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_refund_success"
+      },
       rawBody: refundPayload
     }),
     refRes
@@ -741,31 +910,35 @@ test("Webhook rejects forged signature, deduplicates duplicates, handles capture
   assert.equal(mockDb.db.orders[0].status, "refunded");
   assert.equal(mockDb.db.entitlements[0].revoked, true);
 
-  // 5. Failed payment marks separate created order as failed
+  // 7. Failed / user-dropped payment marks separate created order as failed
   mockDb.db.orders.push({
     id: "ord-fail-1",
     product_id: "22222222-2222-4222-8222-222222222222",
     email: "fail@example.com",
-    razorpay_order_id: "order_fail_1",
+    cashfree_order_id: "order_cf_fail_1",
     amount_paise: 49900,
     currency: "INR",
     status: "created"
   });
   const failPayload = Buffer.from(
     JSON.stringify({
-      event: "payment.failed",
-      payload: { payment: { entity: { id: "pay_fail_1", order_id: "order_fail_1" } } }
-    })
+      type: "PAYMENT_FAILED_WEBHOOK",
+      data: {
+        order: { order_id: "order_cf_fail_1" },
+        payment: { cf_payment_id: "900112999", payment_status: "FAILED" }
+      }
+    }),
+    "utf8"
   );
-  const failSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
-    .update(failPayload)
-    .digest("hex");
   const failRes = makeRes();
   await webhook(
     makeReq({
       method: "POST",
-      headers: { "x-razorpay-signature": failSig, "x-razorpay-event-id": "evt_fail_1" },
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(failPayload, nowTs),
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_fail_1"
+      },
       rawBody: failPayload
     }),
     failRes
@@ -781,7 +954,7 @@ test("Expired download token returns identical generic 404", async () => {
     id: "ord-exp-1",
     product_id: "11111111-1111-4111-8111-111111111111",
     email: "buyer@example.com",
-    razorpay_order_id: "free_exp_1",
+    cashfree_order_id: "free_exp_1",
     amount_paise: 0,
     currency: "INR",
     status: "paid"
@@ -1178,9 +1351,13 @@ test("vercel.json security headers and SQL migration RLS invariants are present"
   const rootCsp = findVal(rootHeaders, "Content-Security-Policy");
   assert.ok(rootCsp.includes("frame-ancestors 'none'"));
   assert.ok(!rootCsp.includes("script-src 'self' 'unsafe-inline'"));
+  assert.ok(/script-src[^;]*https:\/\/sdk\.cashfree\.com/.test(rootCsp));
   assert.ok(/script-src[^;]*https:\/\/challenges\.cloudflare\.com/.test(rootCsp));
+  assert.ok(/frame-src[^;]*https:\/\/sdk\.cashfree\.com/.test(rootCsp));
   assert.ok(/frame-src[^;]*https:\/\/challenges\.cloudflare\.com/.test(rootCsp));
+  assert.ok(/connect-src[^;]*https:\/\/api\.cashfree\.com/.test(rootCsp));
   assert.ok(/connect-src[^;]*https:\/\/challenges\.cloudflare\.com/.test(rootCsp));
+  assert.equal(/razorpay/i.test(JSON.stringify(vercel)), false);
   assert.ok(findVal(adminHeaders, "X-Robots-Tag").includes("noindex"));
   assert.ok(findVal(adminHeaders, "Cache-Control").includes("no-store"));
   assert.ok(findVal(adminHeaders, "Content-Security-Policy").includes("https://iqoixboqgjsesjzuojlf.supabase.co"));
@@ -1213,14 +1390,17 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   process.env.GA_MEASUREMENT_ID = "G-TEST123456";
   process.env.GA_API_SECRET = "mp_test_secret_value";
 
-  // 1. /api/config exposes gaMeasurementId + gaMpEnabled flag ONLY, never GA_API_SECRET
+  // 1. /api/config exposes gaMeasurementId + gaMpEnabled + cashfreeMode ONLY, never secrets
   const cfgRes = makeRes();
   await configHandler(makeReq({ method: "GET", url: "/api/config" }), cfgRes);
   assert.equal(cfgRes.statusCode, 200);
   const cfgJson = cfgRes.json();
   assert.equal(cfgJson.gaMeasurementId, "G-TEST123456");
   assert.equal(cfgJson.gaMpEnabled, true);
+  assert.equal(cfgJson.cashfreeMode, "sandbox");
   assert.equal(JSON.stringify(cfgJson).includes("mp_test_secret_value"), false);
+  assert.equal(JSON.stringify(cfgJson).includes("cf_test_app_123456"), false);
+  assert.equal(JSON.stringify(cfgJson).includes("cf_test_secret_xyz_123456"), false);
 
   // 2. Sanitization blocks PII / emails in UTM params and bad client_id values
   const dirtyAnalytics = extractOrderAnalyticsColumns({
@@ -1246,7 +1426,11 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
 
   const createOrder = createCreateOrderHandler({
     getSupabase: () => mockDb,
-    razorpayCreateOrder: async () => ({ id: "order_rzp_unconsented" })
+    cashfreeCreateOrder: async ({ orderId }) => ({
+      order_id: orderId,
+      cf_order_id: "cf_unconsented",
+      payment_session_id: "session_cf_unconsented"
+    })
   });
   const unconsentedCreateRes = makeRes();
   await createOrder(
@@ -1267,21 +1451,25 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   assert.equal(unconsentedOrder.ga_client_id, null);
   assert.equal(unconsentedOrder.ga_consent_granted, false);
 
-  const rzpOrderUnconsented = "order_rzp_unconsented";
-  const sig1 = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-    .update(`${rzpOrderUnconsented}|pay_unconsented`)
-    .digest("hex");
-
+  const cfOrderUnconsented = unconsentedOrder.cashfree_order_id;
   const verifyHandler = createVerifyPaymentHandler({
     getSupabase: () => mockDb,
-    razorpayFetchPayment: async () => ({
-      id: "pay_unconsented",
-      order_id: rzpOrderUnconsented,
-      status: "captured",
-      amount: 49900,
-      currency: "INR"
+    cashfreeFetchOrder: async () => ({
+      order_id: cfOrderUnconsented,
+      order_status: "PAID",
+      order_amount: 499.0,
+      order_currency: "INR"
     }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: "990011",
+        order_id: cfOrderUnconsented,
+        payment_status: "SUCCESS",
+        payment_amount: 499.0,
+        order_amount: 499.0,
+        payment_currency: "INR"
+      }
+    ],
     deliverEmail: async () => ({ sent: false, skipped: true }),
     gaDispatchPurchase: (args) => dispatchGa4OrderPurchase({ ...args, fetchImpl: fakeFetch })
   });
@@ -1292,9 +1480,7 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
       url: "/api/verify-payment",
       headers: { "content-type": "application/json" },
       body: {
-        razorpay_order_id: rzpOrderUnconsented,
-        razorpay_payment_id: "pay_unconsented",
-        razorpay_signature: sig1
+        order_id: cfOrderUnconsented
       }
     }),
     verifyRes1
@@ -1303,10 +1489,14 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   assert.equal(capturedMpBodies.length, 0);
 
   // 4. Consented order: failed webhook -> verify-payment wins -> webhook duplicate -> refund + download
-  let rzpSeq = 1;
+  let cfSeq = 1;
   const createConsentedOrder = createCreateOrderHandler({
     getSupabase: () => mockDb,
-    razorpayCreateOrder: async () => ({ id: `order_rzp_ga_${rzpSeq++}` })
+    cashfreeCreateOrder: async ({ orderId }) => ({
+      order_id: orderId,
+      cf_order_id: `cf_ga_${cfSeq++}`,
+      payment_session_id: `session_cf_ga_${cfSeq}`
+    })
   });
   const createRes2 = makeRes();
   await createConsentedOrder(
@@ -1317,6 +1507,7 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
       body: {
         product_id: "22222222-2222-4222-8222-222222222222",
         email: "buyer.ga@example.com",
+        phone: "9876543210",
         analytics: {
           client_id: "987654.321098",
           session_id: "1797539000",
@@ -1332,32 +1523,38 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   );
   assert.equal(createRes2.statusCode, 201);
   const gaOrderId = createRes2.json().order_id;
+  const gaCfOrderId = createRes2.json().cashfree_order_id;
   assert.equal(capturedMpBodies.length, 0); // Still created, not paid!
 
-  // Webhook payment.failed keeps purchase count at 0
+  // Webhook PAYMENT_FAILED_WEBHOOK keeps purchase count at 0
+  const gaNowTs = String(Date.now());
   const webhookHandler = createWebhookHandler({
     getSupabase: () => mockDb,
     deliverEmail: async () => ({ sent: false, skipped: true }),
     gaDispatchPurchase: (args) => dispatchGa4OrderPurchase({ ...args, fetchImpl: fakeFetch }),
-    gaDispatchRefund: (args) => dispatchGa4OrderRefund({ ...args, fetchImpl: fakeFetch })
+    gaDispatchRefund: (args) => dispatchGa4OrderRefund({ ...args, fetchImpl: fakeFetch }),
+    nowMs: () => Number(gaNowTs)
   });
   const failedBody = Buffer.from(
     JSON.stringify({
-      event: "payment.failed",
-      payload: { payment: { entity: { id: "pay_fail_1", order_id: "order_rzp_ga_1" } } }
+      type: "PAYMENT_FAILED_WEBHOOK",
+      data: {
+        order: { order_id: gaCfOrderId },
+        payment: { cf_payment_id: "880011", payment_status: "FAILED" }
+      }
     }),
     "utf8"
   );
-  const failedSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
-    .update(failedBody)
-    .digest("hex");
   const failedHookRes = makeRes();
   await webhookHandler(
     makeReq({
       method: "POST",
-      url: "/api/razorpay-webhook",
-      headers: { "x-razorpay-signature": failedSig, "x-razorpay-event-id": "evt_ga_fail" },
+      url: "/api/cashfree-webhook",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(failedBody, gaNowTs),
+        "x-webhook-timestamp": gaNowTs,
+        "x-idempotency-key": "evt_ga_fail"
+      },
       rawBody: failedBody
     }),
     failedHookRes
@@ -1366,19 +1563,24 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   assert.equal(capturedMpBodies.length, 0);
 
   // Verify-payment wins & emits exactly 1 INR purchase with zero PII
-  const sig2 = crypto
-    .createHmac("sha256", process.env.RAZORPAY_KEY_SECRET)
-    .update("order_rzp_ga_1|pay_ga_1")
-    .digest("hex");
   const verifyHandler2 = createVerifyPaymentHandler({
     getSupabase: () => mockDb,
-    razorpayFetchPayment: async () => ({
-      id: "pay_ga_1",
-      order_id: "order_rzp_ga_1",
-      status: "captured",
-      amount: 49900,
-      currency: "INR"
+    cashfreeFetchOrder: async () => ({
+      order_id: gaCfOrderId,
+      order_status: "PAID",
+      order_amount: 499.0,
+      order_currency: "INR"
     }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: "880022",
+        order_id: gaCfOrderId,
+        payment_status: "SUCCESS",
+        payment_amount: 499.0,
+        order_amount: 499.0,
+        payment_currency: "INR"
+      }
+    ],
     deliverEmail: async () => ({ sent: false, skipped: true }),
     gaDispatchPurchase: (args) => dispatchGa4OrderPurchase({ ...args, fetchImpl: fakeFetch })
   });
@@ -1389,9 +1591,7 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
       url: "/api/verify-payment",
       headers: { "content-type": "application/json" },
       body: {
-        razorpay_order_id: "order_rzp_ga_1",
-        razorpay_payment_id: "pay_ga_1",
-        razorpay_signature: sig2
+        order_id: gaCfOrderId
       }
     }),
     verifyRes2
@@ -1404,31 +1604,40 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   assert.equal(mpPurchase.client_id, "987654.321098");
   assert.equal(mpPurchase.events[0].name, "purchase");
   assert.equal(mpPurchase.events[0].params.transaction_id, gaOrderId);
+  assert.equal(mpPurchase.events[0].params.payment_type, "cashfree");
   assert.equal(mpPurchase.events[0].params.currency, "INR");
   assert.equal(mpPurchase.events[0].params.value, 499);
   assert.equal(mpPurchase.events[0].params.items[0].item_id, "low-budget-starter-pack");
   assert.equal(mpPurchase.events[0].params.items[0].item_name, "Low-Budget Starter Pack");
   assert.equal(JSON.stringify(mpPurchase).includes("buyer.ga@example.com"), false);
-  assert.equal(JSON.stringify(mpPurchase).includes("pay_ga_1"), false);
+  assert.equal(JSON.stringify(mpPurchase).includes("880022"), false);
 
-  // Subsequent webhook payment.captured does NOT double-send purchase
+  // Subsequent webhook PAYMENT_SUCCESS_WEBHOOK does NOT double-send purchase
   const capBody = Buffer.from(
     JSON.stringify({
-      event: "payment.captured",
-      payload: { payment: { entity: { id: "pay_ga_1", order_id: "order_rzp_ga_1", amount: 49900, currency: "INR" } } }
+      type: "PAYMENT_SUCCESS_WEBHOOK",
+      data: {
+        order: { order_id: gaCfOrderId, order_amount: 499.0, order_currency: "INR" },
+        payment: {
+          cf_payment_id: "880022",
+          payment_status: "SUCCESS",
+          payment_amount: 499.0,
+          payment_currency: "INR"
+        }
+      }
     }),
     "utf8"
   );
-  const capSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
-    .update(capBody)
-    .digest("hex");
   const capRes = makeRes();
   await webhookHandler(
     makeReq({
       method: "POST",
-      url: "/api/razorpay-webhook",
-      headers: { "x-razorpay-signature": capSig, "x-razorpay-event-id": "evt_ga_cap" },
+      url: "/api/cashfree-webhook",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(capBody, gaNowTs),
+        "x-webhook-timestamp": gaNowTs,
+        "x-idempotency-key": "evt_ga_cap"
+      },
       rawBody: capBody
     }),
     capRes
@@ -1454,24 +1663,31 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   assert.equal(dlResBad.statusCode, 404);
   assert.equal(capturedMpBodies.length, 2);
 
-  // Refund deduplication across refund.created webhook + admin mark-refund
+  // Refund deduplication across REFUND_STATUS_WEBHOOK (SUCCESS) + admin mark-refund
   const refundBody = Buffer.from(
     JSON.stringify({
-      event: "refund.created",
-      payload: { refund: { entity: { id: "rfnd_1", payment_id: "pay_ga_1" } } }
+      type: "REFUND_STATUS_WEBHOOK",
+      data: {
+        refund: {
+          cf_refund_id: "rfnd_cf_1",
+          cf_payment_id: "880022",
+          order_id: gaCfOrderId,
+          refund_status: "SUCCESS"
+        }
+      }
     }),
     "utf8"
   );
-  const refundSig = crypto
-    .createHmac("sha256", process.env.RAZORPAY_WEBHOOK_SECRET)
-    .update(refundBody)
-    .digest("hex");
   const refundRes = makeRes();
   await webhookHandler(
     makeReq({
       method: "POST",
-      url: "/api/razorpay-webhook",
-      headers: { "x-razorpay-signature": refundSig, "x-razorpay-event-id": "evt_ga_rfnd" },
+      url: "/api/cashfree-webhook",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(refundBody, gaNowTs),
+        "x-webhook-timestamp": gaNowTs,
+        "x-idempotency-key": "evt_ga_rfnd"
+      },
       rawBody: refundBody
     }),
     refundRes
@@ -1515,7 +1731,7 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   };
   const fallbackRes = await insertOrderSafe({
     supabase: fallbackSupabase,
-    coreOrder: { id: "ord-fallback", product_id: "p1", email: "a@b.com", razorpay_order_id: "rzp", amount_paise: 100, currency: "INR", status: "created" },
+    coreOrder: { id: "ord-fallback", product_id: "p1", email: "a@b.com", cashfree_order_id: "cf_ord_fb", amount_paise: 100, currency: "INR", status: "created" },
     rawAnalytics: { consent_granted: true, client_id: "123.456" }
   });
   assert.equal(fallbackRes.error, null);
@@ -1567,4 +1783,208 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
     fetchImpl: failingMpFetch
   });
   assert.equal(failMpResult.sent, false);
+});
+
+test("Cashfree REST client, environment routing, currency mismatch, webhook amount tamper & migration invariants", async () => {
+  // 1. Sandbox default vs explicit production routing
+  const sandboxEnv = getEnv({ CASHFREE_APP_ID: "app1", CASHFREE_SECRET_KEY: "sec1" });
+  assert.equal(getCashfreeMode(sandboxEnv), "sandbox");
+  assert.equal(getCashfreeBaseUrl(sandboxEnv), "https://sandbox.cashfree.com/pg");
+
+  const prodEnv = getEnv({
+    CASHFREE_ENV: "production",
+    CASHFREE_API_VERSION: "2025-01-01",
+    CASHFREE_APP_ID: "app_prod",
+    CASHFREE_SECRET_KEY: "sec_prod"
+  });
+  assert.equal(getCashfreeMode(prodEnv), "production");
+  assert.equal(getCashfreeBaseUrl(prodEnv), "https://api.cashfree.com/pg");
+
+  // 2. REST helper headers & Rupees formatting
+  const calls = [];
+  const mockFetch = async (url, init) => {
+    calls.push({ url, method: init.method, headers: init.headers, body: init.body ? JSON.parse(init.body) : null });
+    if (url.endsWith("/orders")) {
+      return new Response(
+        JSON.stringify({ order_id: "ord_1", cf_order_id: "cf_1", payment_session_id: "session_1" }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      );
+    }
+    if (url.endsWith("/orders/ord_1/payments")) {
+      return new Response(JSON.stringify([{ cf_payment_id: "pay_1", payment_status: "SUCCESS" }]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+    return new Response(JSON.stringify({ order_id: "ord_1", order_status: "PAID" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  };
+
+  const created = await createCashfreeOrder(
+    {
+      orderId: "ord_1",
+      amountPaise: 49900,
+      currency: "INR",
+      customerId: "cust_1",
+      customerEmail: "buyer@example.com",
+      customerPhone: "9876543210",
+      returnUrl: "https://store.example.com/success?order_id={order_id}",
+      notifyUrl: "https://store.example.com/api/cashfree-webhook"
+    },
+    sandboxEnv,
+    mockFetch
+  );
+  assert.equal(created.payment_session_id, "session_1");
+  assert.equal(calls[0].url, "https://sandbox.cashfree.com/pg/orders");
+  assert.equal(calls[0].headers["x-client-id"], "app1");
+  assert.equal(calls[0].headers["x-client-secret"], "sec1");
+  assert.equal(calls[0].headers["x-api-version"], "2025-01-01");
+  assert.equal(calls[0].body.order_amount, 499);
+  assert.equal(calls[0].body.order_currency, "INR");
+
+  await fetchCashfreeOrder("ord_1", prodEnv, mockFetch);
+  assert.equal(calls[1].url, "https://api.cashfree.com/pg/orders/ord_1");
+
+  const payments = await fetchCashfreeOrderPayments("ord_1", prodEnv, mockFetch);
+  assert.equal(payments.length, 1);
+  assert.equal(calls[2].url, "https://api.cashfree.com/pg/orders/ord_1/payments");
+
+  // 3. Signature verification rejects wrong secret & invalid timestamp
+  const rawBuf = Buffer.from('{"type":"PAYMENT_SUCCESS_WEBHOOK"}', "utf8");
+  const nowTs = String(Date.now());
+  const sig = signCashfreeWebhook(rawBuf, nowTs, "sec_prod");
+  assert.equal(
+    verifyCashfreeWebhookSignature({
+      rawBodyBuffer: rawBuf,
+      signature: sig,
+      timestamp: nowTs,
+      secretKey: "sec_prod",
+      nowMs: Number(nowTs)
+    }),
+    true
+  );
+  assert.equal(
+    verifyCashfreeWebhookSignature({
+      rawBodyBuffer: rawBuf,
+      signature: sig,
+      timestamp: nowTs,
+      secretKey: "wrong_secret",
+      nowMs: Number(nowTs)
+    }),
+    false
+  );
+  assert.equal(
+    verifyCashfreeWebhookSignature({
+      rawBodyBuffer: rawBuf,
+      signature: sig,
+      timestamp: "bad_ts",
+      secretKey: "sec_prod"
+    }),
+    false
+  );
+
+  // 4. Webhook amount mismatch & PAYMENT_USER_DROPPED_WEBHOOK never grant entitlements
+  const mockDb = createMockSupabase();
+  mockDb.db.orders.push({
+    id: "ord-mismatch-1",
+    product_id: "22222222-2222-4222-8222-222222222222",
+    email: "buyer@example.com",
+    cashfree_order_id: "cf_ord_mismatch",
+    amount_paise: 49900,
+    currency: "INR",
+    status: "created"
+  });
+  const webhook = createWebhookHandler({ getSupabase: () => mockDb, nowMs: () => Number(nowTs) });
+  const mismatchBody = Buffer.from(
+    JSON.stringify({
+      type: "PAYMENT_SUCCESS_WEBHOOK",
+      data: {
+        order: { order_id: "cf_ord_mismatch", order_amount: 1.0, order_currency: "INR" },
+        payment: { cf_payment_id: "pay_m1", payment_status: "SUCCESS", payment_amount: 1.0, payment_currency: "INR" }
+      }
+    }),
+    "utf8"
+  );
+  const mismatchRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(mismatchBody, nowTs),
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_mismatch"
+      },
+      rawBody: mismatchBody
+    }),
+    mismatchRes
+  );
+  assert.equal(mismatchRes.statusCode, 200);
+  assert.equal(mismatchRes.json().ignored, "amount_mismatch");
+  assert.equal(mockDb.db.orders[0].status, "created");
+  assert.equal(mockDb.db.entitlements.length, 0);
+
+  const droppedBody = Buffer.from(
+    JSON.stringify({
+      type: "PAYMENT_USER_DROPPED_WEBHOOK",
+      data: {
+        order: { order_id: "cf_ord_mismatch" },
+        payment: { cf_payment_id: "pay_drop", payment_status: "USER_DROPPED" }
+      }
+    }),
+    "utf8"
+  );
+  const droppedRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(droppedBody, nowTs),
+        "x-webhook-timestamp": nowTs,
+        "x-idempotency-key": "idem_dropped"
+      },
+      rawBody: droppedBody
+    }),
+    droppedRes
+  );
+  assert.equal(droppedRes.statusCode, 200);
+  assert.equal(mockDb.db.orders[0].status, "failed");
+  assert.equal(mockDb.db.entitlements.length, 0);
+
+  // 5. Currency mismatch in verify-payment rejected
+  mockDb.db.orders[0].status = "created";
+  const currVerify = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    cashfreeFetchOrder: async () => ({
+      order_id: "cf_ord_mismatch",
+      order_status: "PAID",
+      order_amount: 499.0,
+      order_currency: "USD"
+    }),
+    cashfreeFetchPayments: async () => []
+  });
+  const currRes = makeRes();
+  await currVerify(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: "cf_ord_mismatch" }
+    }),
+    currRes
+  );
+  assert.equal(currRes.statusCode, 400);
+  assert.equal(mockDb.db.entitlements.length, 0);
+
+  // 6. Cashfree DB migration exists and preserves data non-destructively
+  const migrationPath = path.join(
+    process.cwd(),
+    "supabase",
+    "migrations",
+    "202612190002_cashfree_orders.sql"
+  );
+  const migrationSql = fs.readFileSync(migrationPath, "utf8");
+  assert.ok(migrationSql.includes("rename column razorpay_order_id to cashfree_order_id"));
+  assert.ok(migrationSql.includes("rename column razorpay_payment_id to cashfree_payment_id"));
+  assert.equal(/\bdrop\s+table\b|\bdelete\s+from\b|\btruncate\b/i.test(migrationSql), false);
 });
