@@ -58,8 +58,7 @@ for (const file of ROOT_HTML_AND_SEO_FILES) {
   }
 }
 
-// Copy admin portal
-copyRecursive(path.join(root, "admin"), path.join(distDir, "admin"));
+// Store admin portal is served exclusively via gated /api/admin-portal (never statically in dist/).
 
 // Copy public assets (CSS, JS, SVG)
 copyRecursive(path.join(root, "public", "assets"), path.join(distDir, "assets"));

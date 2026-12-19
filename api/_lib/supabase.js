@@ -1,6 +1,6 @@
 import { createClient } from "@supabase/supabase-js";
 import { getEnv, requireEnvValue } from "./env.js";
-import { HttpError } from "./http.js";
+import { HttpError, logSecurityEvent } from "./http.js";
 
 export function getServiceSupabase(env = getEnv()) {
   const url = requireEnvValue(env.supabaseUrl, "SUPABASE_URL");
@@ -36,17 +36,19 @@ function decodeJwtPayload(jwt) {
 export async function requireAdminSession(req, env = getEnv(), { getSupabase = getServiceSupabase } = {}) {
   const authHeader = String(req.headers?.authorization || "");
   if (!authHeader.startsWith("Bearer ")) {
+    logSecurityEvent("admin_auth_missing_token");
     throw new HttpError(401, "Authentication required.");
   }
   const jwt = authHeader.slice(7).trim();
   if (!jwt || jwt.length > 8192) {
+    logSecurityEvent("admin_auth_malformed_token");
     throw new HttpError(401, "Invalid access token.");
   }
 
   const supabase = getSupabase(env);
   const { data, error } = await supabase.auth.getUser(jwt);
   if (error || !data?.user) {
-    console.warn("[admin-auth] rejected step=get_user", {
+    logSecurityEvent("admin_auth_invalid_session", {
       status: error?.status || null,
       code: error?.code || error?.name || null
     });
@@ -55,12 +57,12 @@ export async function requireAdminSession(req, env = getEnv(), { getSupabase = g
 
   const payload = decodeJwtPayload(jwt);
   if (!payload || payload.sub !== data.user.id) {
-    console.warn("[admin-auth] rejected step=token_claims");
+    logSecurityEvent("admin_auth_invalid_claims");
     throw new HttpError(401, "Invalid token claims.");
   }
 
   if (payload.aal !== "aal2") {
-    console.warn("[admin-auth] rejected step=mfa_aal2", { aal: payload.aal || null });
+    logSecurityEvent("admin_auth_mfa_required", { aal: payload.aal || null });
     throw new HttpError(403, "Multi-factor authentication (TOTP) is required.");
   }
 
@@ -68,7 +70,7 @@ export async function requireAdminSession(req, env = getEnv(), { getSupabase = g
   const maxAgeSec = env.adminSessionTimeoutMinutes * 60;
   const nowSec = Math.floor(Date.now() / 1000);
   if (!issuedAtSec || nowSec - issuedAtSec > maxAgeSec) {
-    console.warn("[admin-auth] rejected step=session_timeout");
+    logSecurityEvent("admin_auth_session_timeout");
     throw new HttpError(401, "Admin session timed out. Please sign in again.");
   }
 
@@ -79,7 +81,7 @@ export async function requireAdminSession(req, env = getEnv(), { getSupabase = g
     .maybeSingle();
 
   if (adminErr || !adminRow) {
-    console.warn("[admin-auth] rejected step=admins_allowlist", {
+    logSecurityEvent("admin_auth_privilege_denied", {
       hasError: Boolean(adminErr),
       code: adminErr?.code || null
     });

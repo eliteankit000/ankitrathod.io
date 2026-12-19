@@ -438,8 +438,12 @@
     const orderA = a.sort_order === b.sort_order ? idxA : a.sort_order;
     const orderB = a.sort_order === b.sort_order ? idxB : b.sort_order;
 
-    await supabaseClient.from("products").update({ sort_order: orderB }).eq("id", a.id);
-    await supabaseClient.from("products").update({ sort_order: orderA }).eq("id", b.id);
+    const { error: errA } = await supabaseClient.from("products").update({ sort_order: orderB }).eq("id", a.id);
+    const { error: errB } = await supabaseClient.from("products").update({ sort_order: orderA }).eq("id", b.id);
+    if (errA || errB) {
+      setStatus("#global-banner", (errA || errB).message || "Failed to reorder products.", true);
+      return;
+    }
     await writeClientAudit("reorder_products", "product", a.id, { swapped_with: b.id });
     await loadProducts();
   }

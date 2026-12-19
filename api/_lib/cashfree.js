@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import { getEnv, requireEnvValue } from "./env.js";
 
 const DEFAULT_API_VERSION = "2025-01-01";
-const WEBHOOK_MAX_AGE_SECONDS = 300;
+const WEBHOOK_MAX_AGE_SECONDS = 86400; // 24 hours (covers Cashfree automatic retry backoff)
+const WEBHOOK_MAX_FUTURE_SECONDS = 300;
 
 export function getCashfreeMode(env = getEnv()) {
   return env.cashfreeEnv === "production" ? "production" : "sandbox";
@@ -36,14 +37,22 @@ export function timingSafeEqualBase64(sigA, sigB) {
   return crypto.timingSafeEqual(bufA, bufB);
 }
 
-export function isValidWebhookTimestamp(timestamp, { maxAgeSeconds = WEBHOOK_MAX_AGE_SECONDS, nowMs = Date.now() } = {}) {
+export function isValidWebhookTimestamp(
+  timestamp,
+  {
+    maxAgeSeconds = WEBHOOK_MAX_AGE_SECONDS,
+    maxFutureSeconds = WEBHOOK_MAX_FUTURE_SECONDS,
+    nowMs = Date.now()
+  } = {}
+) {
   const tsStr = String(timestamp || "").trim();
   if (!/^\d{10,16}$/.test(tsStr)) return false;
   const parsed = Number(tsStr);
   if (!Number.isFinite(parsed) || parsed <= 0) return false;
-  if (maxAgeSeconds <= 0) return true;
   const tsMs = tsStr.length <= 10 ? parsed * 1000 : parsed;
-  return Math.abs(nowMs - tsMs) <= maxAgeSeconds * 1000;
+  if (tsMs - nowMs > maxFutureSeconds * 1000) return false;
+  if (maxAgeSeconds > 0 && nowMs - tsMs > maxAgeSeconds * 1000) return false;
+  return true;
 }
 
 /**

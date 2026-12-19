@@ -1,12 +1,14 @@
 import crypto from "node:crypto";
 import { z } from "zod";
+import { requireAdminGate } from "./_lib/admin-gate.js";
 import { getEnv } from "./_lib/env.js";
 import { sendDownloadEmail } from "./_lib/email.js";
-import { buildExpiryTimestamp, rotateEntitlementToken } from "./_lib/entitlements.js";
+import { rotateEntitlementToken } from "./_lib/entitlements.js";
 import {
   enforceHttpGuard,
   handleRouteError,
   HttpError,
+  logSecurityEvent,
   maskEmail,
   readJsonBody,
   sendJson
@@ -78,13 +80,16 @@ function extractQueryParam(req, key) {
 }
 
 async function writeAuditLog(supabase, actorId, action, entity, entityId, metadata = {}) {
-  await supabase.from("audit_log").insert({
+  const { error } = await supabase.from("audit_log").insert({
     actor: actorId,
     action,
     entity,
     entity_id: String(entityId),
     metadata
   });
+  if (error) {
+    console.error("[admin-audit] failed to record audit entry:", error.message || "Unknown");
+  }
 }
 
 /**
@@ -132,11 +137,12 @@ export async function inspectUploadedObjectStream(readableStream, expectedKind, 
 }
 
 export function createAdminHandler({
+  verifyGate = requireAdminGate,
   authenticateAdmin = requireAdminSession,
   deliverEmail = sendDownloadEmail,
   gaDispatchRefund = dispatchGa4OrderRefund,
   fetchSignedStream = async (signedUrl) => {
-    const resp = await fetch(signedUrl);
+    const resp = await fetch(signedUrl, { signal: AbortSignal.timeout(15000) });
     if (!resp.ok || !resp.body) {
       throw new HttpError(400, "Could not inspect uploaded file in storage.");
     }
@@ -145,6 +151,7 @@ export function createAdminHandler({
 } = {}) {
   return async function handler(req, res) {
     try {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow, noarchive");
       if (
         !enforceHttpGuard(req, res, {
           methods: ["GET", "POST"],
@@ -158,6 +165,7 @@ export function createAdminHandler({
       }
 
       const env = getEnv();
+      await verifyGate(req, env);
       const { supabase, user } = await authenticateAdmin(req, env);
       const action = String(extractAction(req)).trim();
 
@@ -235,7 +243,8 @@ export function createAdminHandler({
           return sendJson(res, 200, { entries: data || [] });
         }
 
-        throw new HttpError(400, "Unknown admin action.");
+        logSecurityEvent("admin_unknown_action", { action });
+      throw new HttpError(400, "Unknown admin action.");
       }
 
       // POST actions
@@ -308,6 +317,17 @@ export function createAdminHandler({
         if (!metaCheck.valid) {
           await supabase.storage.from("product-files").remove([storagePath]).catch(() => {});
           throw new HttpError(400, metaCheck.error);
+        }
+
+        const { data: product, error: prodErr } = await supabase
+          .from("products")
+          .select("id")
+          .eq("id", productId)
+          .maybeSingle();
+        if (prodErr) throw prodErr;
+        if (!product) {
+          await supabase.storage.from("product-files").remove([storagePath]).catch(() => {});
+          throw new HttpError(404, "Product not found.");
         }
 
         const { data: signedRead, error: signedErr } = await supabase.storage
@@ -386,6 +406,16 @@ export function createAdminHandler({
         if (ordErr) throw ordErr;
         if (!order || order.status !== "paid") {
           throw new HttpError(400, "Only paid orders can receive a download link.");
+        }
+
+        const { data: existingEnt, error: entCheckErr } = await supabase
+          .from("entitlements")
+          .select("id")
+          .eq("order_id", order.id)
+          .maybeSingle();
+        if (entCheckErr) throw entCheckErr;
+        if (!existingEnt) {
+          throw new HttpError(404, "Entitlement not found for order.");
         }
 
         const rotated = await rotateEntitlementToken({
@@ -480,16 +510,22 @@ export function createAdminHandler({
         const parsed = orderActionSchema.safeParse(body);
         if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
 
-        const { error: updOrderErr } = await supabase
+        const { data: refundedOrder, error: updOrderErr } = await supabase
           .from("orders")
           .update({ status: "refunded" })
-          .eq("id", parsed.data.order_id);
+          .eq("id", parsed.data.order_id)
+          .select("id")
+          .maybeSingle();
         if (updOrderErr) throw updOrderErr;
+        if (!refundedOrder) {
+          throw new HttpError(404, "Order not found.");
+        }
 
-        await supabase
+        const { error: revokeErr } = await supabase
           .from("entitlements")
           .update({ revoked: true })
           .eq("order_id", parsed.data.order_id);
+        if (revokeErr) throw revokeErr;
 
         await writeAuditLog(supabase, user.id, "mark_refund", "order", parsed.data.order_id);
         await gaDispatchRefund({
@@ -536,6 +572,7 @@ export function createAdminHandler({
         return sendJson(res, 200, { ok: true });
       }
 
+      logSecurityEvent("admin_unknown_action", { action });
       throw new HttpError(400, "Unknown admin action.");
     } catch (err) {
       handleRouteError(res, err, "admin");

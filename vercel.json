@@ -5,6 +5,41 @@
   "outputDirectory": "dist",
   "cleanUrls": true,
   "trailingSlash": false,
+  "functions": {
+    "api/admin-portal.js": {
+      "includeFiles": "admin/**"
+    }
+  },
+  "rewrites": [
+    {
+      "source": "/admin",
+      "destination": "/api/admin-portal?asset=index.html"
+    },
+    {
+      "source": "/admin/",
+      "destination": "/api/admin-portal?asset=index.html"
+    },
+    {
+      "source": "/admin/index.html",
+      "destination": "/api/admin-portal?asset=index.html"
+    },
+    {
+      "source": "/admin/admin.js",
+      "destination": "/api/admin-portal?asset=admin.js"
+    },
+    {
+      "source": "/admin/admin-helpers.js",
+      "destination": "/api/admin-portal?asset=admin-helpers.js"
+    },
+    {
+      "source": "/admin/admin.css",
+      "destination": "/api/admin-portal?asset=admin.css"
+    },
+    {
+      "source": "/admin/(.*)",
+      "destination": "/api/admin-portal?asset=unauthorized"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",
@@ -73,6 +108,23 @@
         {
           "key": "Content-Security-Policy",
           "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' https://iqoixboqgjsesjzuojlf.supabase.co; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests"
+        }
+      ]
+    },
+    {
+      "source": "/api/admin-gate(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow, noarchive"
+        },
+        {
+          "key": "Cache-Control",
+          "value": "no-store, no-cache, must-revalidate, private"
+        },
+        {
+          "key": "Referrer-Policy",
+          "value": "no-referrer"
         }
       ]
     },

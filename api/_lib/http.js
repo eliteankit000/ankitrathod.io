@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import net from "node:net";
 import { getEnv } from "./env.js";
 
 export class HttpError extends Error {
@@ -12,13 +13,32 @@ export class HttpError extends Error {
 
 export function applySecurityHeaders(
   res,
-  { cacheControl = "no-store, no-cache, must-revalidate, private" } = {}
+  {
+    cacheControl = "no-store, no-cache, must-revalidate, private",
+    csp = "default-src 'none'; frame-ancestors 'none'"
+  } = {}
 ) {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("X-Frame-Options", "DENY");
   res.setHeader("Referrer-Policy", "no-referrer");
   res.setHeader("Cache-Control", cacheControl);
-  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
+  res.setHeader("Content-Security-Policy", csp);
+}
+
+function safeParseOrigin(rawUrl) {
+  try {
+    return rawUrl ? new URL(rawUrl).origin : "";
+  } catch {
+    return "";
+  }
+}
+
+function safeParseHost(rawUrl) {
+  try {
+    return rawUrl ? new URL(rawUrl).host : "";
+  } catch {
+    return "";
+  }
 }
 
 function getAllowedOriginsSet(req, env) {
@@ -31,11 +51,38 @@ function getAllowedOriginsSet(req, env) {
       host.startsWith("127.0.0.1:");
     if (isLocalHost && env.nodeEnv !== "production") {
       allowed.add(`http://${host}`);
-    } else if (env.siteUrl && new URL(env.siteUrl).host === host) {
+    } else if (safeParseHost(env.siteUrl) === host) {
       allowed.add(`https://${host}`);
     }
   }
   return allowed;
+}
+
+export function parseCookies(req) {
+  const rawCookie = String(req.headers?.cookie || "");
+  const out = {};
+  if (!rawCookie) return out;
+  for (const part of rawCookie.split(";")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      out[key] = decodeURIComponent(rawVal);
+    } catch {
+      out[key] = rawVal;
+    }
+  }
+  return out;
+}
+
+export function logSecurityEvent(eventName, details = {}) {
+  try {
+    console.warn(`[security] ${eventName}`, JSON.stringify(details));
+  } catch {
+    console.warn(`[security] ${eventName}`);
+  }
 }
 
 /**
@@ -48,6 +95,7 @@ export function enforceHttpGuard(
   {
     methods = ["GET"],
     requireOriginMatch = true,
+    requireExplicitOrigin = false,
     cacheControl = "no-store, no-cache, must-revalidate, private"
   } = {}
 ) {
@@ -57,9 +105,11 @@ export function enforceHttpGuard(
   const allowedOrigins = getAllowedOriginsSet(req, env);
 
   if (origin) {
-    if (allowedOrigins.size > 0 && !allowedOrigins.has(origin)) {
+    const originBlocked =
+      allowedOrigins.size > 0 ? !allowedOrigins.has(origin) : env.nodeEnv === "production";
+    if (originBlocked) {
       if (env.nodeEnv === "production") {
-        console.warn("[http-guard] origin rejected", { origin });
+        logSecurityEvent("origin_rejected", { origin });
       }
       sendError(res, 403, "Origin not allowed.");
       return false;
@@ -89,12 +139,30 @@ export function enforceHttpGuard(
   if (requireOriginMatch && req.method !== "GET" && req.method !== "HEAD") {
     const secFetchSite = String(req.headers?.["sec-fetch-site"] || "").toLowerCase();
     if (secFetchSite === "cross-site") {
+      logSecurityEvent("cross_site_rejected", { secFetchSite });
       sendError(res, 403, "Cross-site requests are not permitted.");
       return false;
     }
-    if (origin && allowedOrigins.size > 0 && !allowedOrigins.has(origin)) {
-      sendError(res, 403, "Origin not allowed.");
-      return false;
+    if (origin) {
+      if (
+        (allowedOrigins.size > 0 && !allowedOrigins.has(origin)) ||
+        (allowedOrigins.size === 0 && env.nodeEnv === "production")
+      ) {
+        sendError(res, 403, "Origin not allowed.");
+        return false;
+      }
+    } else {
+      const referer = String(req.headers?.referer || "").trim();
+      const refOrigin = safeParseOrigin(referer);
+      if (refOrigin && allowedOrigins.size > 0 && !allowedOrigins.has(refOrigin)) {
+        logSecurityEvent("referer_rejected", { refOrigin });
+        sendError(res, 403, "Origin not allowed.");
+        return false;
+      }
+      if (requireExplicitOrigin && secFetchSite !== "same-origin" && !refOrigin) {
+        sendError(res, 403, "Missing request origin.");
+        return false;
+      }
     }
   }
 
@@ -144,7 +212,12 @@ export async function readJsonBody(req, maxBytes = 16384) {
   }
 
   let parsed;
-  if (req.body !== undefined && typeof req.body === "object" && !Buffer.isBuffer(req.body) && typeof req.on !== "function") {
+  if (
+    req.body !== undefined &&
+    typeof req.body === "object" &&
+    !Buffer.isBuffer(req.body) &&
+    typeof req.on !== "function"
+  ) {
     const size = Buffer.byteLength(JSON.stringify(req.body), "utf8");
     if (size > maxBytes) {
       throw new HttpError(413, "Request payload too large.");
@@ -165,16 +238,35 @@ export async function readJsonBody(req, maxBytes = 16384) {
   return parsed;
 }
 
-export function getClientIp(req) {
-  const realIp = req.headers?.["x-real-ip"];
-  if (typeof realIp === "string" && realIp.trim()) {
-    return realIp.trim();
+export function normalizeIpAddress(raw) {
+  const trimmed = String(raw || "").trim();
+  if (!trimmed) return "";
+  const candidate = trimmed.startsWith("::ffff:") ? trimmed.slice(7) : trimmed;
+  return net.isIP(candidate) ? candidate : "";
+}
+
+export function getClientIp(req, env = getEnv()) {
+  if (env.trustCloudflareProxy) {
+    const cfIp = normalizeIpAddress(req.headers?.["cf-connecting-ip"]);
+    if (cfIp) return cfIp;
   }
-  const forwarded = req.headers?.["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
-    return forwarded.split(",")[0].trim();
+
+  const vercelFwd = String(req.headers?.["x-vercel-forwarded-for"] || "");
+  if (vercelFwd) {
+    const parts = vercelFwd.split(",").map((p) => normalizeIpAddress(p)).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
   }
-  return req.socket?.remoteAddress || "0.0.0.0";
+
+  const realIp = normalizeIpAddress(req.headers?.["x-real-ip"]);
+  if (realIp) return realIp;
+
+  const forwarded = String(req.headers?.["x-forwarded-for"] || "");
+  if (forwarded) {
+    const parts = forwarded.split(",").map((p) => normalizeIpAddress(p)).filter(Boolean);
+    if (parts.length > 0) return parts[parts.length - 1];
+  }
+
+  return normalizeIpAddress(req.socket?.remoteAddress) || "0.0.0.0";
 }
 
 export function hashIp(ip, secret) {
@@ -207,5 +299,5 @@ export function handleRouteError(res, err, contextLabel = "api") {
   }
   const message = err?.name === "ConfigError" ? err.message : "An unexpected error occurred.";
   console.error(`[${contextLabel}]`, err?.name || "Error", err?.message || "Unknown");
-  return sendError(res, err?.name === "ConfigError" ? 500 : 500, message);
+  return sendError(res, 500, message);
 }

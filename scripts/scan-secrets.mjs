@@ -8,6 +8,8 @@ const FORBIDDEN_SECRET_LITERALS = [
   "SUPABASE_SERVICE_ROLE_KEY",
   "CASHFREE_APP_ID",
   "CASHFREE_SECRET_KEY",
+  "ADMIN_GATE_SECRET",
+  "ADMIN_GATE_RECOVERY_KEY",
   "TURNSTILE_SECRET_KEY",
   "GA_API_SECRET",
   "UPSTASH_REDIS_REST_TOKEN",
@@ -44,9 +46,10 @@ if (!fs.existsSync(distDir)) {
   throw new Error("dist/ does not exist. Run npm run build first.");
 }
 
-// 1. Ensure no private server/migration/config files leaked into dist/
+// 1. Ensure no private server/migration/config/admin files leaked into dist/
 for (const forbidden of [
   "api",
+  "admin",
   "supabase",
   "package.json",
   "package-lock.json",

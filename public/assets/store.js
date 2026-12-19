@@ -38,6 +38,8 @@
   let turnstileLoaderPromise = null;
   let cashfreeLoaderPromise = null;
   let checkoutInFlight = false;
+  let freeInFlight = false;
+  let subscribeInFlight = false;
   let revealObserver = null;
   let catalogImpressionObserver = null;
   let catalogListTracked = false;
@@ -705,7 +707,7 @@
 
   async function handleFreeSubmit(event) {
     event.preventDefault();
-    if (!activeProduct) return;
+    if (!activeProduct || freeInFlight) return;
 
     const form = event.currentTarget;
     const emailInput = form.elements.email;
@@ -729,6 +731,7 @@
 
     emailInput.removeAttribute("aria-invalid");
     setDialogStatus(status, "Preparing your free download…", false);
+    freeInFlight = true;
     btn.disabled = true;
 
     try {
@@ -751,6 +754,7 @@
       sessionStorage.setItem("ar_order_receipt", JSON.stringify(data));
       window.location.href = "/success";
     } catch (err) {
+      freeInFlight = false;
       btn.disabled = false;
       resetTurnstile("free");
       setDialogStatus(status, err.message || "Unable to process request.", true);
@@ -774,6 +778,7 @@
 
     form.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (subscribeInFlight) return;
       if (!email.value.trim() || !email.validity.valid) {
         say("Enter a valid email address, like name@example.com.", true);
         email.focus();
@@ -787,6 +792,7 @@
       }
 
       say("Sending…");
+      subscribeInFlight = true;
       send.disabled = true;
 
       try {
@@ -810,6 +816,7 @@
         resetTurnstile("newsletter");
         say(err.message || "Subscription failed.", true);
       } finally {
+        subscribeInFlight = false;
         send.disabled = false;
       }
     });
@@ -853,6 +860,7 @@
     );
 
     $("#free-modal")?.addEventListener("close", () => {
+      freeInFlight = false;
       clearTurnstileWidget("free", "free-turnstile");
       const freeForm = $("#free-form");
       const submitBtn = freeForm?.querySelector('button[type="submit"]');

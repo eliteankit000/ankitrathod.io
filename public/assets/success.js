@@ -118,6 +118,11 @@
   }
 
   if (queryOrderId && /^[A-Za-z0-9_-]{3,80}$/.test(queryOrderId)) {
+    try {
+      window.history?.replaceState?.({}, "", "/success");
+    } catch {
+      // Ignore history errors
+    }
     verifyRedirectOrder(queryOrderId);
     return;
   }

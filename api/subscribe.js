@@ -6,7 +6,7 @@ import {
   readJsonBody,
   sendJson
 } from "./_lib/http.js";
-import { enforceRateLimit } from "./_lib/ratelimit.js";
+import { enforceIdentifierRateLimit, enforceRateLimit } from "./_lib/ratelimit.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 import { verifyTurnstileToken } from "./_lib/turnstile.js";
 import { formatZodError, subscribeSchema } from "./_lib/validation.js";
@@ -36,6 +36,9 @@ export function createSubscribeHandler({
       const turnstile = await verifyTurnstile(turnstileToken, req, env);
       if (!turnstile.ok) {
         throw new HttpError(400, turnstile.error);
+      }
+      if (!(await enforceIdentifierRateLimit(req, res, "subscribe-email", email))) {
+        return;
       }
 
       const supabase = getSupabase(env);

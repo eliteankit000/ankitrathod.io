@@ -87,6 +87,15 @@ Configure all of these in **Vercel → Project Settings → Environment Variable
 | `DOWNLOAD_MAX_COUNT` | Server | Default `5` |
 | `MAX_UPLOAD_MB` | Server | Default `100` |
 | `ADMIN_SESSION_TIMEOUT_MINUTES` | Server | Default `60` |
+| `ADMIN_GATE_MODE` | Server | Pre-login admin gate mode: `otp`, `cloudflare`, or `cloudflare+otp` (default `otp`) |
+| `ADMIN_OWNER_EMAIL` | **Server-only** | Explicit authorized owner email(s) allowed through the `/admin` access gate |
+| `ADMIN_GATE_SECRET` | **Server-only Secret** | Random 64-char hex secret signing `__Host-ar_admin_gate` & OTP challenges |
+| `ADMIN_GATE_RECOVERY_KEY` | **Server-only Secret** | Optional break-glass recovery secret for owner access if email delivery fails |
+| `ADMIN_ALLOWED_IPS` | Server | Optional comma-separated static public IPs allowed to access `/admin` |
+| `ADMIN_GATE_TTL_MINUTES` | Server | Pre-auth gate cookie TTL in minutes (default `240`) |
+| `CF_ACCESS_TEAM_DOMAIN` | Server | Required if `ADMIN_GATE_MODE` uses `cloudflare` (e.g. `team.cloudflareaccess.com`) |
+| `CF_ACCESS_AUD` | Server | Cloudflare Access Application Audience (`AUD`) tag |
+| `TRUST_CLOUDFLARE_PROXY` | Server | Set `true` only when domain traffic is proxied through Cloudflare |
 
 ---
 
@@ -139,6 +148,13 @@ rollback;
 
 ### Step D: Upload Your First Guide & Packs
 In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded as `published` and Free) and upload files + publish the 3 Idea Packs when ready.
+
+### Step E: Configure the Pre-Login `/admin` Access Gate
+`/admin` and `/api/admin` are gated server-side **before** the Supabase login page or admin JS/CSS are served:
+1. Set `ADMIN_OWNER_EMAIL` to your exact owner email address in Vercel Environment Variables.
+2. Generate `ADMIN_GATE_SECRET` (`openssl rand -hex 32`) and `ADMIN_GATE_RECOVERY_KEY` (`openssl rand -hex 24`) and add them to Vercel Environment Variables.
+3. Ensure `EMAIL_PROVIDER=resend`, `RESEND_API_KEY`, and `EMAIL_FROM` are configured so one-time access codes can be sent (or use `ADMIN_GATE_RECOVERY_KEY` if needed).
+4. Optional: If proxying your custom domain through Cloudflare Access, set `ADMIN_GATE_MODE=cloudflare` (or `cloudflare+otp`), `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, and `TRUST_CLOUDFLARE_PROXY=true`. Direct `*.vercel.app` bypass attempts without the signed Cloudflare JWT are automatically rejected with HTTP `403`.
 
 ---
 

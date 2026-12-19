@@ -13,6 +13,8 @@ import { createClaimFreeHandler } from "../api/claim-free.js";
 import { createSubscribeHandler } from "../api/subscribe.js";
 import { createDownloadHandler } from "../api/download.js";
 import { createAdminHandler, inspectUploadedObjectStream } from "../api/admin.js";
+import { createAdminGateHandler } from "../api/admin-gate.js";
+import { createAdminPortalHandler } from "../api/admin-portal.js";
 import configHandler from "../api/config.js";
 import {
   extractOrderAnalyticsColumns,
@@ -22,6 +24,11 @@ import {
   insertOrderSafe
 } from "../api/_lib/ga4.js";
 import { __resetMemoryRateLimitForTests } from "../api/_lib/ratelimit.js";
+import {
+  __clearCloudflareJwksCacheForTests,
+  verifyAdminGateRequest
+} from "../api/_lib/admin-gate.js";
+import { getClientIp } from "../api/_lib/http.js";
 import {
   createCashfreeOrder,
   fetchCashfreeOrder,
@@ -56,10 +63,19 @@ function resetTestEnv() {
   process.env.DOWNLOAD_MAX_COUNT = "5";
   process.env.MAX_UPLOAD_MB = "100";
   process.env.ADMIN_SESSION_TIMEOUT_MINUTES = "60";
+  process.env.ADMIN_GATE_MODE = "otp";
+  process.env.ADMIN_OWNER_EMAIL = "owner@example.com";
+  process.env.ADMIN_GATE_SECRET = "test-admin-gate-secret-32-chars-min-ok";
+  process.env.ADMIN_GATE_RECOVERY_KEY = "test-recovery-key-32-chars-minimum-ok";
+  delete process.env.ADMIN_ALLOWED_IPS;
+  delete process.env.CF_ACCESS_TEAM_DOMAIN;
+  delete process.env.CF_ACCESS_AUD;
+  delete process.env.TRUST_CLOUDFLARE_PROXY;
   delete process.env.UPSTASH_REDIS_REST_URL;
   delete process.env.UPSTASH_REDIS_REST_TOKEN;
   delete process.env.GA_MEASUREMENT_ID;
   delete process.env.GA_API_SECRET;
+  __clearCloudflareJwksCacheForTests();
 }
 
 function makeRes() {
@@ -789,8 +805,8 @@ test("Cashfree webhook rejects forged/stale signatures, deduplicates duplicates,
   );
   assert.equal(forgedRes.statusCode, 401);
 
-  // 2. Stale timestamp replay (>5m) rejected with 401
-  const staleTs = String(Number(nowTs) - 10 * 60 * 1000);
+  // 2. Stale timestamp replay (>24h) and far-future (>5m) rejected with 401
+  const staleTs = String(Number(nowTs) - 25 * 60 * 60 * 1000);
   const staleSig = signCashfreeWebhook(successPayload, staleTs);
   const staleRes = makeRes();
   await webhook(
@@ -806,6 +822,22 @@ test("Cashfree webhook rejects forged/stale signatures, deduplicates duplicates,
     staleRes
   );
   assert.equal(staleRes.statusCode, 401);
+
+  const futureTs = String(Number(nowTs) + 10 * 60 * 1000);
+  const futureRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(successPayload, futureTs),
+        "x-webhook-timestamp": futureTs,
+        "x-idempotency-key": "idem_evt_future"
+      },
+      rawBody: successPayload
+    }),
+    futureRes
+  );
+  assert.equal(futureRes.statusCode, 401);
 
   // 3. Valid signature captures payment and creates 1 entitlement
   const validSig = signCashfreeWebhook(successPayload, nowTs);
@@ -1263,6 +1295,7 @@ test("Upload validation rejects disguised executables, scripts, bad MIME types, 
   assert.equal(badInspect.valid, false);
 
   const adminHandler = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
     authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } }),
     fetchSignedStream: async () => Readable.from([Buffer.from("MZ\x90\x00disguised-exe")])
   });
@@ -1698,6 +1731,7 @@ test("GA4 Measurement Protocol enforces consent, deduplication across verify+web
   assert.equal(capturedMpBodies[2].body.events[0].params.transaction_id, gaOrderId);
 
   const adminHandler = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
     authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } }),
     gaDispatchRefund: (args) => dispatchGa4OrderRefund({ ...args, fetchImpl: fakeFetch })
   });
@@ -1987,4 +2021,474 @@ test("Cashfree REST client, environment routing, currency mismatch, webhook amou
   assert.ok(migrationSql.includes("rename column razorpay_order_id to cashfree_order_id"));
   assert.ok(migrationSql.includes("rename column razorpay_payment_id to cashfree_payment_id"));
   assert.equal(/\bdrop\s+table\b|\bdelete\s+from\b|\btruncate\b/i.test(migrationSql), false);
+});
+
+test("Admin lockdown blocks /admin page, assets, and /api/admin until owner gate passes while keeping existing auth intact", async () => {
+  const mockDb = createMockSupabase();
+  const portal = createAdminPortalHandler();
+  const adminApi = createAdminHandler({
+    authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } })
+  });
+
+  // 1. Fail-closed when ADMIN_OWNER_EMAIL is unset
+  const savedOwner = process.env.ADMIN_OWNER_EMAIL;
+  process.env.ADMIN_OWNER_EMAIL = "";
+  const uncfgPortalRes = makeRes();
+  await portal(makeReq({ method: "GET", url: "/api/admin-portal?asset=index.html" }), uncfgPortalRes);
+  assert.equal(uncfgPortalRes.statusCode, 503);
+  assert.equal(uncfgPortalRes.bodyText.includes("Admin Sign In"), false);
+
+  const uncfgApiRes = makeRes();
+  await adminApi(
+    makeReq({
+      method: "GET",
+      url: "/api/admin?action=summary",
+      headers: { authorization: "Bearer test" }
+    }),
+    uncfgApiRes
+  );
+  assert.equal(uncfgApiRes.statusCode, 503);
+  process.env.ADMIN_OWNER_EMAIL = savedOwner;
+
+  // 2. Unauthorized visitors cannot view /admin login screen, admin.js, or /api/admin
+  const unauthPage = makeRes();
+  await portal(makeReq({ method: "GET", url: "/api/admin-portal?asset=index.html" }), unauthPage);
+  assert.equal(unauthPage.statusCode, 401);
+  assert.equal(unauthPage.bodyText.includes("Admin Sign In"), false);
+  assert.equal(unauthPage.bodyText.includes("supabaseAnonKey"), false);
+  assert.equal(unauthPage.bodyText.includes("/api/admin?"), false);
+
+  const unauthAsset = makeRes();
+  await portal(makeReq({ method: "GET", url: "/api/admin-portal?asset=admin.js" }), unauthAsset);
+  assert.equal(unauthAsset.statusCode, 401);
+  assert.equal(unauthAsset.bodyText.includes("supabaseClient"), false);
+
+  const unauthApi = makeRes();
+  await adminApi(
+    makeReq({
+      method: "GET",
+      url: "/api/admin?action=summary",
+      headers: { authorization: "Bearer customer-jwt" }
+    }),
+    unauthApi
+  );
+  assert.equal(unauthApi.statusCode, 401);
+
+  // 3. OTP request hides owner identity (same response for wrong email & owner email)
+  let lastSentOtp = null;
+  let emailSentCount = 0;
+  const gateHandler = createAdminGateHandler({
+    getSupabase: () => mockDb,
+    sendOtpEmail: async ({ code }) => {
+      emailSentCount += 1;
+      lastSentOtp = code;
+      return { sent: true };
+    }
+  });
+
+  const wrongReq = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=request-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "intruder@example.com" }
+    }),
+    wrongReq
+  );
+  assert.equal(wrongReq.statusCode, 200);
+  assert.equal(emailSentCount, 0);
+  assert.equal(wrongReq.getHeader("set-cookie"), undefined);
+
+  const ownerReq = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=request-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "owner@example.com" }
+    }),
+    ownerReq
+  );
+  assert.equal(ownerReq.statusCode, 200);
+  assert.equal(emailSentCount, 1);
+  assert.match(lastSentOtp, /^[0-9]{6}$/);
+  assert.equal(ownerReq.json().message, wrongReq.json().message);
+
+  const chalCookieHeader = String(ownerReq.getHeader("set-cookie")).split(";")[0];
+
+  // 4. Wrong OTP rejected; valid OTP passes once and rejects replay; grants /admin & /api/admin access
+  const badOtpRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json", cookie: chalCookieHeader },
+      body: { code: "000000" }
+    }),
+    badOtpRes
+  );
+  assert.equal(badOtpRes.statusCode, 401);
+
+  const goodOtpRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json", cookie: chalCookieHeader },
+      body: { code: lastSentOtp }
+    }),
+    goodOtpRes
+  );
+  assert.equal(goodOtpRes.statusCode, 200);
+  const setCookies = goodOtpRes.getHeader("set-cookie");
+  assert.ok(Array.isArray(setCookies));
+  const gateCookiePair = setCookies[0].split(";")[0];
+  assert.ok(setCookies[0].includes("HttpOnly"));
+  assert.ok(setCookies[0].includes("SameSite=Strict"));
+
+  // Replay of same OTP challenge MUST fail
+  const replayOtpRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json", cookie: chalCookieHeader },
+      body: { code: lastSentOtp }
+    }),
+    replayOtpRes
+  );
+  assert.equal(replayOtpRes.statusCode, 401);
+
+  // Authorized owner with gate cookie now reaches untouched admin login page & assets
+  const authPage = makeRes();
+  await portal(
+    makeReq({
+      method: "GET",
+      url: "/api/admin-portal?asset=index.html",
+      headers: { cookie: gateCookiePair }
+    }),
+    authPage
+  );
+  assert.equal(authPage.statusCode, 200);
+  assert.ok(authPage.bodyText.includes("Admin Sign In"));
+  assert.ok(authPage.bodyText.includes('id="mfa-form"'));
+
+  const authJs = makeRes();
+  await portal(
+    makeReq({
+      method: "GET",
+      url: "/api/admin-portal?asset=admin.js",
+      headers: { cookie: gateCookiePair }
+    }),
+    authJs
+  );
+  assert.equal(authJs.statusCode, 200);
+  assert.ok(authJs.bodyText.includes("signInWithPassword"));
+
+  // With valid gate cookie AND valid admin session, /api/admin succeeds
+  const authApi = makeRes();
+  await adminApi(
+    makeReq({
+      method: "GET",
+      url: "/api/admin?action=summary",
+      headers: { authorization: "Bearer test", cookie: gateCookiePair }
+    }),
+    authApi
+  );
+  assert.equal(authApi.statusCode, 200);
+
+  // 5. Recovery key grants gate access when valid and rejects wrong key
+  const badRecRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "owner@example.com", recovery_key: "wrong-recovery-key-1234567890" }
+    }),
+    badRecRes
+  );
+  assert.equal(badRecRes.statusCode, 401);
+
+  const goodRecRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "owner@example.com", recovery_key: process.env.ADMIN_GATE_RECOVERY_KEY }
+    }),
+    goodRecRes
+  );
+  assert.equal(goodRecRes.statusCode, 200);
+
+  // 6. IP allowlist enforcement & path-traversal / OTP rate-limit checks (in otp mode)
+  process.env.ADMIN_ALLOWED_IPS = "198.51.100.10";
+  const ipBlockedRes = makeRes();
+  await portal(
+    makeReq({
+      method: "GET",
+      url: "/api/admin-portal?asset=index.html",
+      headers: { cookie: gateCookiePair, "x-vercel-forwarded-for": "203.0.113.99" }
+    }),
+    ipBlockedRes
+  );
+  assert.equal(ipBlockedRes.statusCode, 403);
+  delete process.env.ADMIN_ALLOWED_IPS;
+
+  // Path traversal / unknown asset attempt blocked even with valid gate cookie
+  const travRes = makeRes();
+  await portal(
+    makeReq({
+      method: "GET",
+      url: "/api/admin-portal?asset=../package.json",
+      headers: { cookie: gateCookiePair }
+    }),
+    travRes
+  );
+  assert.equal(travRes.statusCode, 404);
+
+  // Admin gate verify rate-limits brute force attempts (5 / 15m -> 6th returns 429)
+  __resetMemoryRateLimitForTests();
+  for (let i = 0; i < 5; i += 1) {
+    const attemptRes = makeRes();
+    await gateHandler(
+      makeReq({
+        method: "POST",
+        url: "/api/admin-gate?action=verify-otp",
+        headers: { "content-type": "application/json" },
+        body: { code: "123456" }
+      }),
+      attemptRes
+    );
+    assert.equal(attemptRes.statusCode, 401);
+  }
+  const lockedRes = makeRes();
+  await gateHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json" },
+      body: { code: "123456" }
+    }),
+    lockedRes
+  );
+  assert.equal(lockedRes.statusCode, 429);
+
+  // 7. Cloudflare Access RS256 JWT verification blocks *.vercel.app bypass & non-owner emails
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const jwk = { ...publicKey.export({ format: "jwk" }), kid: "cf-key-1", alg: "RS256", use: "sig" };
+  process.env.ADMIN_GATE_MODE = "cloudflare";
+  process.env.CF_ACCESS_TEAM_DOMAIN = "ankit-team.cloudflareaccess.com";
+  process.env.CF_ACCESS_AUD = "aud-tag-123";
+
+  const signCfJwt = (claims) => {
+    const hdr = Buffer.from(JSON.stringify({ alg: "RS256", kid: "cf-key-1" })).toString("base64url");
+    const body = Buffer.from(JSON.stringify(claims)).toString("base64url");
+    const sig = crypto.sign("sha256", Buffer.from(`${hdr}.${body}`), privateKey).toString("base64url");
+    return `${hdr}.${body}.${sig}`;
+  };
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  const cfGateMissing = await verifyAdminGateRequest(makeReq({ method: "GET" }), undefined, {
+    fetchImpl: async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }),
+    nowSec
+  });
+  assert.equal(cfGateMissing.ok, false);
+  assert.equal(cfGateMissing.status, 403);
+
+  const wrongEmailJwt = signCfJwt({
+    iss: "https://ankit-team.cloudflareaccess.com",
+    aud: ["aud-tag-123"],
+    email: "stranger@example.com",
+    iat: nowSec,
+    exp: nowSec + 300
+  });
+  const cfWrongEmail = await verifyAdminGateRequest(
+    makeReq({ method: "GET", headers: { "cf-access-jwt-assertion": wrongEmailJwt } }),
+    undefined,
+    { fetchImpl: async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }), nowSec }
+  );
+  assert.equal(cfWrongEmail.ok, false);
+
+  const validOwnerJwt = signCfJwt({
+    iss: "https://ankit-team.cloudflareaccess.com",
+    aud: ["aud-tag-123"],
+    email: "owner@example.com",
+    iat: nowSec,
+    exp: nowSec + 300
+  });
+  const cfValid = await verifyAdminGateRequest(
+    makeReq({ method: "GET", headers: { "cf-access-jwt-assertion": validOwnerJwt } }),
+    undefined,
+    { fetchImpl: async () => new Response(JSON.stringify({ keys: [jwk] }), { status: 200 }), nowSec }
+  );
+  assert.equal(cfValid.ok, true);
+  assert.equal(cfValid.email, "owner@example.com");
+
+  // 8. dist/admin MUST NOT exist after build
+  assert.equal(fs.existsSync(path.join(process.cwd(), "dist", "admin")), false);
+});
+
+test("Security hardening: IP spoofing defense, safe SITE_URL, Turnstile host binding, webhook retry tolerance & admin API error fixes", async () => {
+  // 1. Proxy IP extraction prioritizes trusted x-vercel-forwarded-for & rejects junk strings
+  const spoofedReq = makeReq({
+    headers: {
+      "cf-connecting-ip": "1.1.1.1", // ignored when TRUST_CLOUDFLARE_PROXY != true
+      "x-forwarded-for": "8.8.8.8, 198.51.100.77",
+      "x-vercel-forwarded-for": "203.0.113.55"
+    }
+  });
+  assert.equal(getClientIp(spoofedReq), "203.0.113.55");
+
+  const junkReq = makeReq({
+    headers: { "x-vercel-forwarded-for": "not-an-ip", "x-real-ip": "bad", "x-forwarded-for": "198.51.100.5" },
+    socket: { remoteAddress: "127.0.0.1" }
+  });
+  assert.equal(getClientIp(junkReq), "198.51.100.5");
+
+  // 2. Malformed SITE_URL never crashes API routes with TypeError
+  process.env.SITE_URL = "ankitrathodio.us.ci"; // missing https://
+  const safeRes = makeRes();
+  await configHandler(makeReq({ method: "GET", url: "/api/config" }), safeRes);
+  assert.equal(safeRes.statusCode, 200);
+  resetTestEnv();
+
+  // 3. Production Turnstile hostname check blocks cross-host tokens
+  process.env.NODE_ENV = "production";
+  const badHostCheck = await verifyTurnstileToken(
+    "valid-tok",
+    makeReq({ method: "POST", headers: { host: "store.example.com" } }),
+    undefined,
+    async () =>
+      new Response(JSON.stringify({ success: true, hostname: "attacker.example" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+  );
+  assert.equal(badHostCheck.ok, false);
+
+  const okHostCheck = await verifyTurnstileToken(
+    "valid-tok",
+    makeReq({ method: "POST", headers: { host: "store.example.com" } }),
+    undefined,
+    async () =>
+      new Response(JSON.stringify({ success: true, hostname: "store.example.com" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      })
+  );
+  assert.equal(okHostCheck.ok, true);
+  resetTestEnv();
+
+  // 4. Cashfree webhook retry after 2 hours passes signature & timestamp checks cleanly
+  const mockDb = createMockSupabase();
+  mockDb.db.orders.push({
+    id: "ord-retry-1",
+    product_id: "22222222-2222-4222-8222-222222222222",
+    email: "buyer@example.com",
+    cashfree_order_id: "cf_ord_retry",
+    amount_paise: 49900,
+    currency: "INR",
+    status: "created"
+  });
+  const nowMs = Date.now();
+  const twoHoursAgoTs = String(nowMs - 2 * 60 * 60 * 1000);
+  const retryPayload = Buffer.from(
+    JSON.stringify({
+      type: "PAYMENT_SUCCESS_WEBHOOK",
+      data: {
+        order: { order_id: "cf_ord_retry", order_amount: 499.0, order_currency: "INR" },
+        payment: { cf_payment_id: "900999888", payment_status: "SUCCESS", payment_amount: 499.0, payment_currency: "INR" }
+      }
+    }),
+    "utf8"
+  );
+  const webhook = createWebhookHandler({
+    getSupabase: () => mockDb,
+    deliverEmail: async () => ({ sent: false }),
+    nowMs: () => nowMs
+  });
+  const retryRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(retryPayload, twoHoursAgoTs),
+        "x-webhook-timestamp": twoHoursAgoTs,
+        "x-idempotency-key": "idem_retry_2h"
+      },
+      rawBody: retryPayload
+    }),
+    retryRes
+  );
+  assert.equal(retryRes.statusCode, 200);
+  assert.equal(mockDb.db.orders[0].status, "paid");
+
+  // 5. Admin API fixes: mark-refund & resend-link return 404 on missing order/entitlement
+  const adminHandler = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
+    authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } })
+  });
+  const missingRefundRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=mark-refund",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { order_id: "44444444-4444-4444-8444-444444444444" }
+    }),
+    missingRefundRes
+  );
+  assert.equal(missingRefundRes.statusCode, 404);
+
+  const missingEntRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=resend-link",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { order_id: "ord-retry-1" }
+    }),
+    missingEntRes
+  );
+  // Note: ord-retry-1 HAS an entitlement created above; test an order WITHOUT entitlement:
+  mockDb.db.orders.push({
+    id: "55555555-5555-4555-8555-555555555555",
+    product_id: "22222222-2222-4222-8222-222222222222",
+    email: "noent@example.com",
+    cashfree_order_id: "cf_noent",
+    amount_paise: 49900,
+    currency: "INR",
+    status: "paid"
+  });
+  const noEntRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=resend-link",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { order_id: "55555555-5555-4555-8555-555555555555" }
+    }),
+    noEntRes
+  );
+  assert.equal(noEntRes.statusCode, 404);
+
+  // 6. Production create-order requires explicit phone number (blocks dummy fallback)
+  process.env.CASHFREE_ENV = "production";
+  const prodCreate = createCreateOrderHandler({ getSupabase: () => mockDb });
+  const missingPhoneRes = makeRes();
+  await prodCreate(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        product_id: "22222222-2222-4222-8222-222222222222",
+        email: "prod@example.com"
+      }
+    }),
+    missingPhoneRes
+  );
+  assert.equal(missingPhoneRes.statusCode, 400);
 });

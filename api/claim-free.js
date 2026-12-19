@@ -10,7 +10,7 @@ import {
   readJsonBody,
   sendJson
 } from "./_lib/http.js";
-import { enforceRateLimit } from "./_lib/ratelimit.js";
+import { enforceIdentifierRateLimit, enforceRateLimit } from "./_lib/ratelimit.js";
 import { insertOrderSafe } from "./_lib/ga4.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 import { verifyTurnstileToken } from "./_lib/turnstile.js";
@@ -48,6 +48,9 @@ export function createClaimFreeHandler({
       const turnstile = await verifyTurnstile(turnstileToken, req, env);
       if (!turnstile.ok) {
         throw new HttpError(400, turnstile.error);
+      }
+      if (!(await enforceIdentifierRateLimit(req, res, "claim-free-email", email))) {
+        return;
       }
 
       const supabase = getSupabase(env);

@@ -8,6 +8,7 @@ import {
   applySecurityHeaders,
   handleRouteError,
   HttpError,
+  logSecurityEvent,
   readRawBody,
   sendJson
 } from "./_lib/http.js";
@@ -42,6 +43,7 @@ export function createWebhookHandler({
       const signatureHeader = String(req.headers?.["x-webhook-signature"] || "").trim();
       const timestampHeader = String(req.headers?.["x-webhook-timestamp"] || "").trim();
       if (!signatureHeader || !timestampHeader) {
+        logSecurityEvent("webhook_missing_signature");
         throw new HttpError(401, "Missing webhook signature headers.");
       }
 
@@ -57,6 +59,7 @@ export function createWebhookHandler({
           nowMs: nowMs()
         })
       ) {
+        logSecurityEvent("webhook_invalid_signature");
         throw new HttpError(401, "Invalid webhook signature.");
       }
 

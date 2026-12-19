@@ -9,7 +9,7 @@ import {
   readJsonBody,
   sendJson
 } from "./_lib/http.js";
-import { enforceRateLimit } from "./_lib/ratelimit.js";
+import { enforceIdentifierRateLimit, enforceRateLimit } from "./_lib/ratelimit.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
 import { createOrderSchema, formatZodError } from "./_lib/validation.js";
 
@@ -41,6 +41,15 @@ export function createCreateOrderHandler({
       const env = getEnv();
       requireEnvValue(env.cashfreeAppId, "CASHFREE_APP_ID");
       requireEnvValue(env.cashfreeSecretKey, "CASHFREE_SECRET_KEY");
+
+      if (getCashfreeMode(env) === "production" && !phone) {
+        throw new HttpError(400, "Enter a valid 10-digit mobile number to proceed.");
+      }
+
+      if (!(await enforceIdentifierRateLimit(req, res, "create-order-email", email))) {
+        return;
+      }
+
       const supabase = getSupabase(env);
 
       // Authoritative lookup from database: never trust client-supplied prices.
