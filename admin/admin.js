@@ -523,7 +523,7 @@
       ? currentOrigin
       : "https://ankitrathodio.us.ci";
 
-    return `${baseUrl}/?product=${encodeURIComponent(slug)}`;
+    return `${baseUrl}/products/${encodeURIComponent(slug)}`;
   }
 
   async function copyTextToClipboard(text) {

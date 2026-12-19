@@ -3257,8 +3257,8 @@ test("Direct product page metadata route, Vercel rewrites, admin Copy Link, and 
   assert.match(String(paidRes.getHeader("content-security-policy")), /default-src 'self'/);
   assert.ok(paidRes.bodyText.includes("<title>Low-Budget Starter Pack (₹499) — Ankit Rathod</title>"));
   assert.ok(paidRes.bodyText.includes('<meta property="og:title" content="Low-Budget Starter Pack (₹499) — Ankit Rathod">'));
-  assert.ok(paidRes.bodyText.includes('<meta property="og:url" content="https://store.example.com/?product=low-budget-starter-pack">'));
-  assert.ok(paidRes.bodyText.includes('<link rel="canonical" href="https://store.example.com/?product=low-budget-starter-pack">'));
+  assert.ok(paidRes.bodyText.includes('<meta property="og:url" content="https://store.example.com/products/low-budget-starter-pack">'));
+  assert.ok(paidRes.bodyText.includes('<link rel="canonical" href="https://store.example.com/products/low-budget-starter-pack">'));
   assert.ok(paidRes.bodyText.includes('<meta property="og:image" content="https://store.example.com/assets/og-card.png">'));
   assert.equal(paidRes.bodyText.includes("storage_path"), false);
 
@@ -3298,11 +3298,6 @@ test("Direct product page metadata route, Vercel rewrites, admin Copy Link, and 
 
   const vercelCfg = JSON.parse(fs.readFileSync(path.join(root, "vercel.json"), "utf8"));
   assert.equal(vercelCfg.functions?.["api/products.js"]?.includeFiles, "index.html");
-  assert.ok(
-    vercelCfg.rewrites.some(
-      (r) => r.source === "/" && r.destination === "/api/products?view=html" && r.has?.[0]?.key === "product"
-    )
-  );
   assert.ok(
     vercelCfg.rewrites.some(
       (r) => r.source === "/products/:slug" && r.destination === "/api/products?view=html&product=:slug"

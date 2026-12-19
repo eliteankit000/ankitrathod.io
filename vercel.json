@@ -15,16 +15,6 @@
   },
   "rewrites": [
     {
-      "source": "/",
-      "has": [
-        {
-          "type": "query",
-          "key": "product"
-        }
-      ],
-      "destination": "/api/products?view=html"
-    },
-    {
       "source": "/products/:slug",
       "destination": "/api/products?view=html&product=:slug"
     },

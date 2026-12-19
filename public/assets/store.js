@@ -43,7 +43,7 @@
   let revealObserver = null;
   const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
-  const DEFAULT_PAGE_TITLE = document.title;
+  const DEFAULT_PAGE_TITLE = "Ankit Rathod: Practical Business Ideas and Startup Playbooks";
   let catalogImpressionObserver = null;
   let catalogListTracked = false;
   let catalogLoaded = false;

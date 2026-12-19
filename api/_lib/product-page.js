@@ -176,7 +176,7 @@ export function createProductPageHandler({
       const productHtml = injectProductMeta(rawHtml, {
         title: `${product.name} (${priceLabel}) — Ankit Rathod`,
         description: cleanDesc || `${product.name} digital playbook by Ankit Rathod.`,
-        canonicalUrl: `${baseOrigin}/?product=${encodeURIComponent(product.slug)}`,
+        canonicalUrl: `${baseOrigin}/products/${encodeURIComponent(product.slug)}`,
         ogImageUrl: `${baseOrigin}/assets/og-card.png`
       });
 
