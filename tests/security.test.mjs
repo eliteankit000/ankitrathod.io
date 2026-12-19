@@ -23,6 +23,7 @@ import {
 } from "../api/_lib/ga4.js";
 import { __resetMemoryRateLimitForTests } from "../api/_lib/ratelimit.js";
 import { hashToken } from "../api/_lib/entitlements.js";
+import { verifyTurnstileToken } from "../api/_lib/turnstile.js";
 import { requireAdminSession } from "../api/_lib/supabase.js";
 import { hexColorSchema, validateUploadMetadata, detectMagicBytes } from "../api/_lib/validation.js";
 
@@ -876,6 +877,103 @@ test("Free claim & newsletter subscribe enforce Turnstile, opt-in separation, an
   assert.ok(rateLimited.getHeader("retry-after"));
 });
 
+test("Turnstile verification rejects missing/invalid/expired/outage tokens and claim-free grants zero entitlements on failure", async () => {
+  resetTestEnv();
+  __resetMemoryRateLimitForTests();
+
+  const mockReq = makeReq({ method: "POST" });
+
+  // 1. Missing/blank token fails closed
+  const blankCheck = await verifyTurnstileToken("   ", mockReq, undefined, async () => {
+    throw new Error("Should not call siteverify for blank token");
+  });
+  assert.equal(blankCheck.ok, false);
+
+  // 2. Cloudflare siteverify success=false (invalid/expired/reused) fails closed
+  const invalidCheck = await verifyTurnstileToken("expired-or-reused", mockReq, undefined, async () =>
+    new Response(JSON.stringify({ success: false, "error-codes": ["timeout-or-duplicate"] }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    })
+  );
+  assert.equal(invalidCheck.ok, false);
+
+  // 3. Cloudflare HTTP 5xx fails closed
+  const httpErrCheck = await verifyTurnstileToken("tok", mockReq, undefined, async () =>
+    new Response("upstream error", { status: 503 })
+  );
+  assert.equal(httpErrCheck.ok, false);
+
+  // 4. Cloudflare network outage/timeout fails closed without crashing
+  const netErrCheck = await verifyTurnstileToken("tok", mockReq, undefined, async () => {
+    throw new Error("network timeout");
+  });
+  assert.equal(netErrCheck.ok, false);
+
+  // 5. Valid token passes and sends secret server-side only
+  let capturedBody = "";
+  const okCheck = await verifyTurnstileToken(
+    "valid-cf-token",
+    mockReq,
+    undefined,
+    async (url, init) => {
+      assert.equal(url, "https://challenges.cloudflare.com/turnstile/v0/siteverify");
+      capturedBody = String(init.body || "");
+      return new Response(JSON.stringify({ success: true }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" }
+      });
+    }
+  );
+  assert.equal(okCheck.ok, true);
+  assert.ok(capturedBody.includes("response=valid-cf-token"));
+  assert.ok(capturedBody.includes(`secret=${process.env.TURNSTILE_SECRET_KEY}`));
+
+  // 6. claim-free rejects missing token (Zod), invalid token, and Cloudflare outage without inserting orders/entitlements
+  const mockDb = createMockSupabase();
+  const claimMissing = createClaimFreeHandler({ getSupabase: () => mockDb });
+  const missingRes = makeRes();
+  await claimMissing(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        product_id: "11111111-1111-4111-8111-111111111111",
+        email: "attacker@example.com",
+        turnstile_token: ""
+      }
+    }),
+    missingRes
+  );
+  assert.equal(missingRes.statusCode, 400);
+  assert.equal(mockDb.db.orders.length, 0);
+  assert.equal(mockDb.db.entitlements.length, 0);
+
+  const claimOutage = createClaimFreeHandler({
+    getSupabase: () => mockDb,
+    verifyTurnstile: (token, req, env) =>
+      verifyTurnstileToken(token, req, env, async () => {
+        throw new Error("siteverify down");
+      })
+  });
+  const outageRes = makeRes();
+  await claimOutage(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        product_id: "11111111-1111-4111-8111-111111111111",
+        email: "attacker@example.com",
+        turnstile_token: "some-token"
+      }
+    }),
+    outageRes
+  );
+  assert.equal(outageRes.statusCode, 400);
+  assert.equal(mockDb.db.orders.length, 0);
+  assert.equal(mockDb.db.entitlements.length, 0);
+});
+
 test("Admin auth blocks non-admins, blocks no-MFA (aal1) sessions, and enforces timeout", async () => {
   const makeFakeJwt = (claims) => {
     const hdr = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString("base64url");
@@ -1077,8 +1175,12 @@ test("vercel.json security headers and SQL migration RLS invariants are present"
 
   assert.ok(findVal(rootHeaders, "Strict-Transport-Security").includes("max-age="));
   assert.equal(findVal(rootHeaders, "X-Content-Type-Options"), "nosniff");
-  assert.ok(findVal(rootHeaders, "Content-Security-Policy").includes("frame-ancestors 'none'"));
-  assert.ok(!findVal(rootHeaders, "Content-Security-Policy").includes("script-src 'self' 'unsafe-inline'"));
+  const rootCsp = findVal(rootHeaders, "Content-Security-Policy");
+  assert.ok(rootCsp.includes("frame-ancestors 'none'"));
+  assert.ok(!rootCsp.includes("script-src 'self' 'unsafe-inline'"));
+  assert.ok(/script-src[^;]*https:\/\/challenges\.cloudflare\.com/.test(rootCsp));
+  assert.ok(/frame-src[^;]*https:\/\/challenges\.cloudflare\.com/.test(rootCsp));
+  assert.ok(/connect-src[^;]*https:\/\/challenges\.cloudflare\.com/.test(rootCsp));
   assert.ok(findVal(adminHeaders, "X-Robots-Tag").includes("noindex"));
   assert.ok(findVal(adminHeaders, "Cache-Control").includes("no-store"));
   assert.ok(findVal(adminHeaders, "Content-Security-Policy").includes("https://iqoixboqgjsesjzuojlf.supabase.co"));

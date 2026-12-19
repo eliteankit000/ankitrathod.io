@@ -1,7 +1,7 @@
 import { getEnv, requireEnvValue } from "./env.js";
 import { getClientIp } from "./http.js";
 
-export async function verifyTurnstileToken(token, req, env = getEnv()) {
+export async function verifyTurnstileToken(token, req, env = getEnv(), fetchImpl = fetch) {
   const secret = requireEnvValue(env.turnstileSecretKey, "TURNSTILE_SECRET_KEY");
   const cleanToken = String(token || "").trim();
   if (!cleanToken) {
@@ -16,11 +16,17 @@ export async function verifyTurnstileToken(token, req, env = getEnv()) {
     form.set("remoteip", ip);
   }
 
-  const response = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: form.toString()
-  });
+  let response;
+  try {
+    response = await fetchImpl("https://challenges.cloudflare.com/turnstile/v0/siteverify", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+      signal: AbortSignal.timeout(5000)
+    });
+  } catch {
+    return { ok: false, error: "Verification service could not be reached. Please try again." };
+  }
 
   if (!response.ok) {
     return { ok: false, error: "Verification service could not be reached. Please try again." };

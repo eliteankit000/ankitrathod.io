@@ -132,7 +132,7 @@ dialog h2{font-size:32px;margin-bottom:20px}dialog p{margin-bottom:16px;font-siz
 .check-row input{margin-top:4px;width:16px;height:16px;accent-color:var(--ink)}
 .consent-note{font-size:13px;color:var(--mute)}
 .consent-note a{text-decoration:underline}
-.turnstile-slot{margin-top:12px;min-height:0}
+.turnstile-slot{margin-top:12px;min-height:0;max-width:100%;overflow-x:auto}
 .catalog-state{grid-column:1 / -1;border:1px solid var(--line);background:#FBFAF6;padding:36px;display:grid;gap:14px;justify-items:start}
 .page-shell{padding:88px 0 112px;display:grid;gap:24px;max-width:780px}
 .page-shell h2{font-size:26px;margin-top:20px}
@@ -174,5 +174,6 @@ dialog h2{font-size:32px;margin-bottom:20px}dialog p{margin-bottom:16px;font-siz
  .logo{font-size:17px}.logo small{font-size:8.5px;letter-spacing:.14em}
  .consent-bar{flex-direction:column;align-items:stretch;padding:16px}
  .consent-actions .btn{flex:1}
+ dialog{width:min(620px,100% - 16px);max-width:calc(100% - 16px);padding:20px 14px;max-height:92vh}
 }
 @media(prefers-reduced-motion:reduce){html{scroll-behavior:auto}*{transition:none!important}}

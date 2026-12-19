@@ -15,11 +15,25 @@
     razorpayKeyId: "",
     turnstileSiteKey: ""
   };
+  let configLoaded = false;
+  let configPromise = null;
   let catalogProducts = [];
   let activeProduct = null;
-  let turnstileWidgets = {
+  const turnstileWidgets = {
     newsletter: null,
     free: null
+  };
+  const turnstileTokens = {
+    newsletter: "",
+    free: ""
+  };
+  const turnstileRenderSeq = {
+    newsletter: 0,
+    free: 0
+  };
+  const turnstileErrorShown = {
+    newsletter: false,
+    free: false
   };
   let turnstileLoaderPromise = null;
   let razorpayLoaderPromise = null;
@@ -68,24 +82,63 @@
     }
   }
 
+  function waitForGlobalCheck(globalCheck, timeoutMs = 3000) {
+    if (globalCheck()) return Promise.resolve();
+    return new Promise((resolve, reject) => {
+      const started = Date.now();
+      const poll = () => {
+        if (globalCheck()) {
+          resolve();
+          return;
+        }
+        if (Date.now() - started >= timeoutMs) {
+          reject(new Error("Script loaded without expected API."));
+          return;
+        }
+        setTimeout(poll, 25);
+      };
+      poll();
+    });
+  }
+
   function loadExternalScript(src, globalCheck) {
     if (globalCheck()) return Promise.resolve();
     return new Promise((resolve, reject) => {
       const existing = document.querySelector(`script[src="${src}"]`);
       if (existing) {
-        existing.addEventListener("load", () => resolve(), { once: true });
-        existing.addEventListener("error", () => reject(new Error("Script failed to load.")), {
-          once: true
-        });
-        return;
+        if (existing.dataset.loadState === "error") {
+          existing.remove();
+        } else if (existing.dataset.loadState === "loaded") {
+          waitForGlobalCheck(globalCheck).then(resolve, () => {
+            existing.remove();
+            reject(new Error("Script failed to initialize."));
+          });
+          return;
+        } else {
+          existing.addEventListener("load", () => waitForGlobalCheck(globalCheck).then(resolve, reject), {
+            once: true
+          });
+          existing.addEventListener("error", () => reject(new Error("Script failed to load.")), {
+            once: true
+          });
+          return;
+        }
       }
       const script = document.createElement("script");
       script.src = src;
       script.async = true;
       script.defer = true;
       script.crossOrigin = "anonymous";
-      script.onload = () => resolve();
-      script.onerror = () => reject(new Error("Could not load verification/checkout service."));
+      script.dataset.loadState = "loading";
+      script.onload = () => {
+        script.dataset.loadState = "loaded";
+        waitForGlobalCheck(globalCheck).then(resolve, reject);
+      };
+      script.onerror = () => {
+        script.dataset.loadState = "error";
+        script.remove();
+        reject(new Error("Could not load verification/checkout service."));
+      };
       document.head.appendChild(script);
     });
   }
@@ -107,10 +160,13 @@
     if (!runtimeConfig.turnstileSiteKey) {
       return Promise.resolve(false);
     }
+    if (window.turnstile && typeof window.turnstile.render === "function") {
+      return Promise.resolve(true);
+    }
     if (!turnstileLoaderPromise) {
       turnstileLoaderPromise = loadExternalScript(
         "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit",
-        () => Boolean(window.turnstile)
+        () => Boolean(window.turnstile && typeof window.turnstile.render === "function")
       )
         .then(() => true)
         .catch(() => {
@@ -121,28 +177,164 @@
     return turnstileLoaderPromise;
   }
 
-  async function renderTurnstileWidget(slotId, keyName) {
-    const slot = document.getElementById(slotId);
-    if (!slot || !runtimeConfig.turnstileSiteKey) return;
-    const ready = await ensureTurnstileLoaded();
-    if (!ready || !window.turnstile) return;
-    if (turnstileWidgets[keyName] !== null) {
+  function setTurnstileErrorStatus(keyName, statusSelector, dialog, message) {
+    if (!statusSelector || (dialog && !dialog.open)) return;
+    turnstileErrorShown[keyName] = true;
+    setDialogStatus($(statusSelector), message, true);
+  }
+
+  function clearTurnstileErrorStatus(keyName, statusSelector) {
+    if (!turnstileErrorShown[keyName]) return;
+    turnstileErrorShown[keyName] = false;
+    if (statusSelector) {
+      setDialogStatus($(statusSelector), "", false);
+    }
+  }
+
+  function clearTurnstileWidget(keyName, slotId) {
+    turnstileRenderSeq[keyName] += 1;
+    turnstileTokens[keyName] = "";
+    turnstileErrorShown[keyName] = false;
+    const widgetId = turnstileWidgets[keyName];
+    turnstileWidgets[keyName] = null;
+    if (widgetId !== null && window.turnstile && typeof window.turnstile.remove === "function") {
       try {
-        window.turnstile.reset(turnstileWidgets[keyName]);
-        return;
+        window.turnstile.remove(widgetId);
       } catch {
-        slot.textContent = "";
+        // Ignore stale widget removal failure
       }
     }
-    turnstileWidgets[keyName] = window.turnstile.render(slot, {
-      sitekey: runtimeConfig.turnstileSiteKey,
-      theme: "light"
-    });
+    const slot = slotId ? document.getElementById(slotId) : null;
+    if (slot) slot.textContent = "";
+  }
+
+  async function renderTurnstileWidget(slotId, keyName, { dialog = null, statusSelector = null } = {}) {
+    const slot = document.getElementById(slotId);
+    if (!slot) return false;
+    const seq = ++turnstileRenderSeq[keyName];
+
+    if (!configLoaded && configPromise) {
+      await configPromise;
+    }
+
+    if (seq !== turnstileRenderSeq[keyName]) return false;
+    if (!runtimeConfig.turnstileSiteKey) {
+      turnstileTokens[keyName] = "";
+      return true;
+    }
+    if (dialog && !dialog.open) return false;
+
+    turnstileTokens[keyName] = "";
+    const ready = await ensureTurnstileLoaded();
+
+    if (seq !== turnstileRenderSeq[keyName]) return false;
+    if (dialog && !dialog.open) return false;
+
+    if (!ready || !window.turnstile || typeof window.turnstile.render !== "function") {
+      setTurnstileErrorStatus(
+        keyName,
+        statusSelector,
+        dialog,
+        "Human verification failed to load. Please check your connection or ad blocker and try again."
+      );
+      return false;
+    }
+
+    if (dialog && typeof requestAnimationFrame === "function") {
+      await new Promise((resolve) => requestAnimationFrame(() => resolve()));
+      if (seq !== turnstileRenderSeq[keyName] || !dialog.open) return false;
+    }
+
+    const existingId = turnstileWidgets[keyName];
+    if (existingId !== null) {
+      if (slot.childElementCount > 0) {
+        try {
+          window.turnstile.reset(existingId);
+          return true;
+        } catch {
+          // Fall through to full removal and re-render
+        }
+      }
+      if (typeof window.turnstile.remove === "function") {
+        try {
+          window.turnstile.remove(existingId);
+        } catch {
+          // Ignore stale removal failure
+        }
+      }
+      turnstileWidgets[keyName] = null;
+    }
+
+    slot.textContent = "";
+    const widgetSize = slot.clientWidth > 0 && slot.clientWidth < 300 ? "compact" : "normal";
+    try {
+      turnstileWidgets[keyName] = window.turnstile.render(slot, {
+        sitekey: runtimeConfig.turnstileSiteKey,
+        theme: "light",
+        size: widgetSize,
+        callback: (token) => {
+          if (seq !== turnstileRenderSeq[keyName]) return;
+          turnstileTokens[keyName] = String(token || "");
+          clearTurnstileErrorStatus(keyName, statusSelector);
+        },
+        "expired-callback": () => {
+          if (seq !== turnstileRenderSeq[keyName]) return;
+          turnstileTokens[keyName] = "";
+          setTurnstileErrorStatus(
+            keyName,
+            statusSelector,
+            dialog,
+            "Verification expired. Please complete the check again."
+          );
+        },
+        "timeout-callback": () => {
+          if (seq !== turnstileRenderSeq[keyName]) return;
+          turnstileTokens[keyName] = "";
+          setTurnstileErrorStatus(
+            keyName,
+            statusSelector,
+            dialog,
+            "Verification timed out. Please complete the check again."
+          );
+        },
+        "error-callback": () => {
+          if (seq !== turnstileRenderSeq[keyName]) return;
+          turnstileTokens[keyName] = "";
+          setTurnstileErrorStatus(
+            keyName,
+            statusSelector,
+            dialog,
+            "Human verification check failed. Please retry."
+          );
+        }
+      });
+      return true;
+    } catch {
+      turnstileWidgets[keyName] = null;
+      turnstileTokens[keyName] = "";
+      slot.textContent = "";
+      setTurnstileErrorStatus(
+        keyName,
+        statusSelector,
+        dialog,
+        "Verification widget could not be displayed. Please reload and try again."
+      );
+      return false;
+    }
   }
 
   function getTurnstileToken(keyName, slotId) {
-    if (window.turnstile && turnstileWidgets[keyName] !== null) {
-      return window.turnstile.getResponse(turnstileWidgets[keyName]) || "";
+    if (window.turnstile && turnstileWidgets[keyName] !== null && typeof window.turnstile.getResponse === "function") {
+      try {
+        const resp = window.turnstile.getResponse(turnstileWidgets[keyName]) || "";
+        turnstileTokens[keyName] = resp;
+        if (resp) return resp;
+      } catch {
+        // Ignore stale widget lookup failure
+      }
+    }
+    if (turnstileTokens[keyName]) {
+      return turnstileTokens[keyName];
     }
     const slot = document.getElementById(slotId);
     const input = slot?.querySelector('input[name="cf-turnstile-response"]');
@@ -150,6 +342,7 @@
   }
 
   function resetTurnstile(keyName) {
+    turnstileTokens[keyName] = "";
     if (window.turnstile && turnstileWidgets[keyName] !== null) {
       try {
         window.turnstile.reset(turnstileWidgets[keyName]);
@@ -336,12 +529,19 @@
     const form = $("#free-form");
 
     if (!dialog || !form) return;
+    const submitBtn = form.querySelector('button[type="submit"]');
+    if (submitBtn) submitBtn.disabled = false;
     title.textContent = product.name;
     setDialogStatus(status, "", false);
     form.elements.email.removeAttribute("aria-invalid");
-    dialog.showModal();
+    if (!dialog.open) {
+      dialog.showModal();
+    }
     window.StoreAnalytics?.trackViewItem(product);
-    renderTurnstileWidget("free-turnstile", "free");
+    renderTurnstileWidget("free-turnstile", "free", {
+      dialog,
+      statusSelector: "#free-status"
+    });
   }
 
   async function handleCheckoutSubmit(event) {
@@ -605,6 +805,15 @@
       })
     );
 
+    $("#free-modal")?.addEventListener("close", () => {
+      clearTurnstileWidget("free", "free-turnstile");
+      const freeForm = $("#free-form");
+      const submitBtn = freeForm?.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = false;
+      freeForm?.elements?.email?.removeAttribute("aria-invalid");
+      setDialogStatus($("#free-status"), "", false);
+    });
+
     $$("[data-free]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -628,20 +837,37 @@
     $("#free-form")?.addEventListener("submit", handleFreeSubmit);
   }
 
-  async function initConfig() {
-    try {
-      const res = await fetch("/api/config", { headers: { Accept: "application/json" } });
-      if (res.ok) {
-        const cfg = await res.json();
-        runtimeConfig = { ...runtimeConfig, ...cfg };
-        window.StoreAnalytics?.initFromConfig(cfg);
-        if (runtimeConfig.turnstileSiteKey) {
-          renderTurnstileWidget("newsletter-turnstile", "newsletter");
+  function initConfig() {
+    if (configPromise) return configPromise;
+    configPromise = (async () => {
+      try {
+        const res = await fetch("/api/config", { headers: { Accept: "application/json" } });
+        if (res.ok) {
+          const cfg = await res.json();
+          runtimeConfig = { ...runtimeConfig, ...cfg };
+          configLoaded = true;
+          window.StoreAnalytics?.initFromConfig(cfg);
+          if (runtimeConfig.turnstileSiteKey) {
+            renderTurnstileWidget("newsletter-turnstile", "newsletter", {
+              statusSelector: "#status"
+            });
+            const freeDialog = $("#free-modal");
+            if (freeDialog?.open && turnstileWidgets.free === null) {
+              renderTurnstileWidget("free-turnstile", "free", {
+                dialog: freeDialog,
+                statusSelector: "#free-status"
+              });
+            }
+          }
         }
+      } catch {
+        // Non-fatal; catalog and error messaging still work
+      } finally {
+        configLoaded = true;
       }
-    } catch {
-      // Non-fatal; catalog and error messaging still work
-    }
+      return runtimeConfig;
+    })();
+    return configPromise;
   }
 
   document.addEventListener("DOMContentLoaded", () => {
