@@ -18,6 +18,9 @@ section{padding:120px 0}
 header{position:sticky;top:0;z-index:20;background:rgba(247,245,240,.97);border-bottom:1px solid var(--line)}
 .bar{display:flex;align-items:center;justify-content:space-between;min-height:76px;gap:24px}
 .logo{text-decoration:none;font:600 20px/1.2 var(--serif);letter-spacing:.08em;white-space:nowrap}
+.logo.logo-brand{display:inline-flex;align-items:center;gap:12px}
+.logo-text{display:block;min-width:0}
+.brand-logo{width:44px;height:44px;border-radius:50%;object-fit:cover;object-position:center;flex-shrink:0;display:block;border:1px solid var(--line)}
 .logo small{display:block;font:500 9.5px/1.8 var(--sans);letter-spacing:.24em;color:var(--mute)}
 nav{display:flex;gap:36px}
 nav a{text-decoration:none;font-size:14px;padding:10px 0;border-bottom:1px solid transparent;transition:border-color .25s}
@@ -171,7 +174,7 @@ dialog h2{font-size:32px;margin-bottom:20px}dialog p{margin-bottom:16px;font-siz
  .steps p{grid-column:2}
  form{flex-direction:column}input[type=email],input[type=tel]{flex:none;width:100%}
  section{padding:72px 0}.head{margin-bottom:44px}
- .logo{font-size:17px}.logo small{font-size:8.5px;letter-spacing:.14em}
+ .logo{font-size:17px}.logo.logo-brand{gap:10px}.brand-logo{width:36px;height:36px}.logo small{font-size:8.5px;letter-spacing:.14em}
  .consent-bar{flex-direction:column;align-items:stretch;padding:16px}
  .consent-actions .btn{flex:1}
  dialog{width:min(620px,100% - 16px);max-width:calc(100% - 16px);padding:20px 14px;max-height:92vh}

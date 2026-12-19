@@ -60,8 +60,12 @@ for (const file of ROOT_HTML_AND_SEO_FILES) {
 
 // Store admin portal is served exclusively via gated /api/admin-portal (never statically in dist/).
 
-// Copy public assets (CSS, JS, SVG)
+// Copy public assets (CSS, JS, SVG, portraits, favicons)
 copyRecursive(path.join(root, "public", "assets"), path.join(distDir, "assets"));
+const rootFaviconSrc = path.join(root, "public", "assets", "favicon.ico");
+if (fs.existsSync(rootFaviconSrc)) {
+  fs.copyFileSync(rootFaviconSrc, path.join(distDir, "favicon.ico"));
+}
 
 // Self-host pinned supabase-js browser UMD bundle
 const supabaseUmdSrc = path.join(
