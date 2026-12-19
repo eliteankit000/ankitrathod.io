@@ -441,7 +441,12 @@
         delBtn.addEventListener("click", () => deleteProduct(p, delBtn));
       }
 
-      actGroup.append(editBtn, toggleBtn, delBtn);
+      const copyBtn = el("button", "btn ghost btn-sm", "Copy Link");
+      copyBtn.type = "button";
+      copyBtn.setAttribute("aria-label", `Copy link for ${p.name}`);
+      copyBtn.addEventListener("click", () => copyProductLink(p, copyBtn));
+
+      actGroup.append(copyBtn, editBtn, toggleBtn, delBtn);
       actTd.append(actGroup);
 
       tr.append(orderTd, titleTd, el("td", "", formatInr(p.price_paise)), fileTd, statusTd, actTd);
@@ -495,6 +500,89 @@
         : `Updated "${prod.name}" status to ${nextStatus}.`;
     setStatus("#products-status", okMsg, false);
     setStatus("#global-banner", okMsg, false);
+  }
+
+  function getCanonicalProductUrl(prod) {
+    const slug = String(prod?.slug || "").trim();
+    if (!slug || !SLUG_RE.test(slug)) {
+      return null;
+    }
+    const configured = String(config.siteUrl || "").trim().replace(/\/+$/, "");
+    const hasHttpsSiteUrl =
+      /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/i.test(configured) &&
+      !/^https:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(configured);
+    const currentOrigin =
+      typeof window !== "undefined" && window.location?.origin ? window.location.origin : "";
+    const isProdOrigin =
+      /^https:\/\/[A-Za-z0-9.-]+(?::\d+)?$/i.test(currentOrigin) &&
+      !/^https:\/\/(localhost|127\.0\.0\.1)(:|\/|$)/i.test(currentOrigin);
+
+    const baseUrl = hasHttpsSiteUrl
+      ? configured
+      : isProdOrigin
+      ? currentOrigin
+      : "https://ankitrathodio.us.ci";
+
+    return `${baseUrl}/?product=${encodeURIComponent(slug)}`;
+  }
+
+  async function copyTextToClipboard(text) {
+    if (
+      navigator.clipboard &&
+      typeof navigator.clipboard.writeText === "function" &&
+      window.isSecureContext
+    ) {
+      await navigator.clipboard.writeText(text);
+      return;
+    }
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.position = "fixed";
+    ta.style.top = "-9999px";
+    ta.style.left = "-9999px";
+    document.body.appendChild(ta);
+    ta.select();
+    ta.setSelectionRange(0, text.length);
+    let copied = false;
+    try {
+      copied = document.execCommand("copy");
+    } finally {
+      ta.remove();
+    }
+    if (!copied) {
+      throw new Error("Clipboard permission unavailable.");
+    }
+  }
+
+  async function copyProductLink(prod, triggerBtn = null) {
+    const shareUrl = getCanonicalProductUrl(prod);
+    if (!shareUrl) {
+      const msg = `Cannot generate link: "${prod?.name || "Product"}" has an invalid URL slug.`;
+      setStatus("#products-status", msg, true);
+      setStatus("#global-banner", msg, true);
+      return;
+    }
+    try {
+      await copyTextToClipboard(shareUrl);
+      if (triggerBtn) {
+        if (triggerBtn._copyTimer) clearTimeout(triggerBtn._copyTimer);
+        triggerBtn.textContent = "Copied!";
+        triggerBtn._copyTimer = setTimeout(() => {
+          triggerBtn.textContent = "Copy Link";
+        }, 1600);
+      }
+      const statusMsg =
+        prod.status === "published"
+          ? `Product link copied! (${shareUrl})`
+          : `Product link copied! Note: "${prod.name}" is ${prod.status}, so customers cannot open it until published.`;
+      setStatus("#products-status", statusMsg, false);
+      setStatus("#global-banner", statusMsg, false);
+    } catch {
+      const errMsg = `Could not access clipboard. Copy this link manually: ${shareUrl}`;
+      setStatus("#products-status", errMsg, true);
+      setStatus("#global-banner", errMsg, true);
+    }
   }
 
   async function deleteProduct(prod, triggerBtn = null) {

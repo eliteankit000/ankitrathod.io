@@ -15,6 +15,7 @@ import { createDownloadHandler } from "../api/download.js";
 import { createAdminHandler, inspectUploadedObjectStream } from "../api/admin.js";
 import { createAdminGateHandler } from "../api/admin-gate.js";
 import { createAdminPortalHandler } from "../api/admin-portal.js";
+import { createProductPageHandler } from "../api/product-page.js";
 import configHandler from "../api/config.js";
 import {
   extractOrderAnalyticsColumns,
@@ -3219,4 +3220,100 @@ test("Product deletion workflow: safe hard-delete for unused products, safe arch
   const adminJs = fs.readFileSync(path.join(process.cwd(), "admin/admin.js"), "utf8");
   assert.match(adminJs, /deletingProductIds/);
   assert.match(adminJs, /setStatus\("#products-status"/);
+});
+
+test("Direct product page metadata route, Vercel rewrites, admin Copy Link, and storefront routing invariants", async () => {
+  const mockDb = createMockSupabase();
+  // Add an archived product to ensure it stays hidden on direct routes
+  mockDb.db.products.push({
+    id: "55555555-5555-4555-8555-555555555555",
+    slug: "archived-playbook",
+    name: "Archived Secret Pack",
+    category: "Archived",
+    description: "Archived item description",
+    label_text: "Business pack",
+    price_paise: 29900,
+    currency: "INR",
+    color: "#233F7A",
+    text_color: "#F7F5F0",
+    status: "archived",
+    is_free: false,
+    sort_order: 5,
+    created_at: new Date().toISOString()
+  });
+
+  const handler = createProductPageHandler({ getSupabase: () => mockDb });
+
+  // 1. Rejects non-GET/HEAD requests
+  const postRes = makeRes();
+  await handler(makeReq({ method: "POST", url: "/?product=low-budget-starter-pack" }), postRes);
+  assert.equal(postRes.statusCode, 405);
+
+  // 2. Valid published paid product returns crawler-compatible Open Graph & canonical tags
+  const paidRes = makeRes();
+  await handler(makeReq({ method: "GET", url: "/?product=low-budget-starter-pack" }), paidRes);
+  assert.equal(paidRes.statusCode, 200);
+  assert.match(String(paidRes.getHeader("content-type")), /text\/html/);
+  assert.match(String(paidRes.getHeader("content-security-policy")), /default-src 'self'/);
+  assert.ok(paidRes.bodyText.includes("<title>Low-Budget Starter Pack (₹499) — Ankit Rathod</title>"));
+  assert.ok(paidRes.bodyText.includes('<meta property="og:title" content="Low-Budget Starter Pack (₹499) — Ankit Rathod">'));
+  assert.ok(paidRes.bodyText.includes('<meta property="og:url" content="https://store.example.com/?product=low-budget-starter-pack">'));
+  assert.ok(paidRes.bodyText.includes('<link rel="canonical" href="https://store.example.com/?product=low-budget-starter-pack">'));
+  assert.ok(paidRes.bodyText.includes('<meta property="og:image" content="https://store.example.com/assets/og-card.png">'));
+  assert.equal(paidRes.bodyText.includes("storage_path"), false);
+
+  // 3. Valid clean path /products/:slug and free product
+  const freePathRes = makeRes();
+  await handler(makeReq({ method: "GET", url: "/products/the-productized-freelancer" }), freePathRes);
+  assert.equal(freePathRes.statusCode, 200);
+  assert.ok(freePathRes.bodyText.includes("The Productized Freelancer (Free Guide)"));
+
+  // 4. Draft, archived, nonexistent, empty, and XSS slugs return 404 without leaking hidden metadata
+  for (const badUrl of [
+    "/?product=secret-draft-pack",
+    "/?product=archived-playbook",
+    "/?product=deleted-product-xyz",
+    "/?product=",
+    "/?product=%3Cscript%3Ealert(1)%3C%2Fscript%3E"
+  ]) {
+    const res = makeRes();
+    await handler(makeReq({ method: "GET", url: badUrl }), res);
+    assert.equal(res.statusCode, 404, `Expected 404 for ${badUrl}`);
+    assert.match(String(res.getHeader("x-robots-tag")), /noindex/);
+    assert.ok(res.bodyText.includes("Product Not Found"));
+    assert.equal(res.bodyText.includes("Secret Draft Pack"), false);
+    assert.equal(res.bodyText.includes("Archived Secret Pack"), false);
+    assert.equal(res.bodyText.includes("<script>alert(1)</script>"), false);
+  }
+
+  // 5. Structural checks across vercel.json, index.html, store.js, admin.js, and og-card.png
+  const root = process.cwd();
+  const vercelCfg = JSON.parse(fs.readFileSync(path.join(root, "vercel.json"), "utf8"));
+  assert.equal(vercelCfg.functions?.["api/product-page.js"]?.includeFiles, "index.html");
+  assert.ok(
+    vercelCfg.rewrites.some(
+      (r) => r.source === "/" && r.destination === "/api/product-page" && r.has?.[0]?.key === "product"
+    )
+  );
+  assert.ok(
+    vercelCfg.rewrites.some(
+      (r) => r.source === "/products/:slug" && r.destination === "/api/product-page?product=:slug"
+    )
+  );
+  assert.ok(vercelCfg.headers.some((h) => h.source === "/api/((?!products|product-page).*)"));
+
+  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  assert.match(indexHtml, /id="product-modal"/);
+
+  const storeJs = fs.readFileSync(path.join(root, "public/assets/store.js"), "utf8");
+  assert.match(storeJs, /openProductDetailModal/);
+  assert.match(storeJs, /openProductNotFoundModal/);
+  assert.match(storeJs, /popstate/);
+
+  const adminScript = fs.readFileSync(path.join(root, "admin/admin.js"), "utf8");
+  assert.match(adminScript, /Copy Link/);
+  assert.match(adminScript, /Product link copied!/);
+  assert.match(adminScript, /getCanonicalProductUrl/);
+
+  assert.ok(fs.existsSync(path.join(root, "public/assets/og-card.png")));
 });

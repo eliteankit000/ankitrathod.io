@@ -17,9 +17,9 @@
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=3">
 <link rel="canonical" href="/">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
-<link rel="stylesheet" href="/assets/main.css?v=2">
+<link rel="stylesheet" href="/assets/main.css?v=3">
 <script src="/assets/analytics.js" defer></script>
-<script src="/assets/store.js" defer></script>
+<script src="/assets/store.js?v=2" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -199,6 +199,37 @@
   </div>
  </form>
  <p class="status" id="free-status" role="status"></p>
+</dialog>
+
+<dialog id="product-modal" aria-labelledby="product-modal-title">
+ <div class="modal-header">
+  <div>
+   <p class="label" id="product-modal-category">Playbook</p>
+   <h2 id="product-modal-title">Digital Playbook</h2>
+  </div>
+  <button class="modal-close" type="button" data-close-dialog aria-label="Close product dialog">&times;</button>
+ </div>
+ <div id="product-modal-body" class="product-detail-layout">
+  <div id="product-modal-cover-wrap" class="product-detail-cover">
+   <div class="book" id="product-modal-book" aria-hidden="true">
+    <div>
+     <span id="product-modal-cover-label">Business pack</span>
+     <strong id="product-modal-cover-title">Playbook</strong>
+     <u></u>
+     <span>Ankit Rathod</span>
+    </div>
+   </div>
+  </div>
+  <div class="product-detail-info">
+   <p id="product-modal-desc" class="lead"></p>
+   <p id="product-modal-price" class="price"></p>
+   <div class="modal-actions">
+    <button id="product-modal-cta" class="btn" type="button">Buy now</button>
+    <a id="product-modal-notify" class="btn" href="#newsletter" hidden>Notify me</a>
+    <button id="product-modal-browse" class="btn ghost" type="button">Browse all playbooks</button>
+   </div>
+  </div>
+ </div>
 </dialog>
 </body>
 </html>

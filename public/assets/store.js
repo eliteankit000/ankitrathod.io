@@ -41,8 +41,14 @@
   let freeInFlight = false;
   let subscribeInFlight = false;
   let revealObserver = null;
+  const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+  const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+  const DEFAULT_PAGE_TITLE = document.title;
   let catalogImpressionObserver = null;
   let catalogListTracked = false;
+  let catalogLoaded = false;
+  let detailModalProduct = null;
+  let suppressProductModalHistoryReset = false;
 
   function formatInr(paise) {
     if (!Number.isFinite(paise) || paise <= 0) return "Free";
@@ -459,6 +465,7 @@
       if (!res.ok) throw new Error("Failed to fetch catalog.");
       const data = await res.json();
       catalogProducts = Array.isArray(data.products) ? data.products : [];
+      catalogLoaded = true;
 
       grid.textContent = "";
       if (catalogProducts.length === 0) {
@@ -467,6 +474,7 @@
           "New business playbooks are being prepared. Subscribe below to get notified first.",
           false
         );
+        handleDirectProductRoute();
         return;
       }
 
@@ -475,6 +483,7 @@
       });
       grid.classList.toggle("four", catalogProducts.length === 4);
       observeReveals(grid);
+      handleDirectProductRoute();
 
       if (!catalogListTracked) {
         if ("IntersectionObserver" in window) {
@@ -507,6 +516,158 @@
         "Please check your connection and try loading the library again.",
         true
       );
+    }
+  }
+
+  function getRequestedProductParam() {
+    try {
+      const params = new URLSearchParams(window.location.search || "");
+      if (params.has("product")) {
+        return { requested: true, key: String(params.get("product") || "").trim().toLowerCase() };
+      }
+      const pathMatch = String(window.location.pathname || "").match(/^\/products\/([^/]+)\/?$/i);
+      if (pathMatch) {
+        return {
+          requested: true,
+          key: decodeURIComponent(pathMatch[1] || "").trim().toLowerCase()
+        };
+      }
+    } catch {
+      return { requested: false, key: "" };
+    }
+    return { requested: false, key: "" };
+  }
+
+  function findRequestedPublishedProduct(key) {
+    if (!key || key.length > 120) return null;
+    const isUuid = UUID_RE.test(key);
+    if (!isUuid && !SLUG_RE.test(key)) return null;
+    return (
+      catalogProducts.find(
+        (p) => p.slug === key || (isUuid && String(p.id || "").toLowerCase() === key)
+      ) || null
+    );
+  }
+
+  function openProductDetailModal(product) {
+    const dialog = $("#product-modal");
+    const body = $("#product-modal-body");
+    const coverWrap = $("#product-modal-cover-wrap");
+    const book = $("#product-modal-book");
+    const coverLabel = $("#product-modal-cover-label");
+    const coverTitle = $("#product-modal-cover-title");
+    const category = $("#product-modal-category");
+    const title = $("#product-modal-title");
+    const desc = $("#product-modal-desc");
+    const price = $("#product-modal-price");
+    const cta = $("#product-modal-cta");
+    const notify = $("#product-modal-notify");
+    if (!dialog || !body) return;
+
+    detailModalProduct = product;
+    if (category) category.textContent = product.category || "Business playbook";
+    if (title) title.textContent = product.name;
+    body.classList.remove("is-not-found");
+    if (coverWrap) coverWrap.hidden = false;
+    if (book) {
+      book.style.setProperty("--c", product.color || "#233F7A");
+      book.style.setProperty("--t", product.text_color || "#F7F5F0");
+    }
+    if (coverLabel) {
+      coverLabel.textContent =
+        product.label_text || (product.is_free ? "Free guide" : "Business pack");
+    }
+    if (coverTitle) {
+      coverTitle.textContent = String(product.name || "").replace(/ Pack$/, "");
+    }
+    if (desc) desc.textContent = product.description || "";
+
+    const readyForDelivery = Boolean(product.has_file);
+    if (!readyForDelivery) {
+      if (price) price.textContent = "Coming soon";
+      if (cta) cta.hidden = true;
+      if (notify) notify.hidden = false;
+    } else if (product.is_free || product.price_paise === 0) {
+      if (price) price.textContent = "Free";
+      if (cta) {
+        cta.hidden = false;
+        cta.textContent = "Get free guide";
+      }
+      if (notify) notify.hidden = true;
+    } else {
+      if (price) price.textContent = formatInr(product.price_paise);
+      if (cta) {
+        cta.hidden = false;
+        cta.textContent = "Buy now";
+      }
+      if (notify) notify.hidden = true;
+    }
+
+    document.title = `${product.name} — Ankit Rathod`;
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+    window.StoreAnalytics?.trackViewItem(product);
+  }
+
+  function openProductNotFoundModal() {
+    const dialog = $("#product-modal");
+    const body = $("#product-modal-body");
+    const coverWrap = $("#product-modal-cover-wrap");
+    const category = $("#product-modal-category");
+    const title = $("#product-modal-title");
+    const desc = $("#product-modal-desc");
+    const price = $("#product-modal-price");
+    const cta = $("#product-modal-cta");
+    const notify = $("#product-modal-notify");
+    if (!dialog || !body) return;
+
+    detailModalProduct = null;
+    if (category) category.textContent = "Unavailable";
+    if (title) title.textContent = "Product not found";
+    body.classList.add("is-not-found");
+    if (coverWrap) coverWrap.hidden = true;
+    if (desc) {
+      desc.textContent = "This product is unavailable, unpublished, or the link may be outdated.";
+    }
+    if (price) price.textContent = "";
+    if (cta) cta.hidden = true;
+    if (notify) notify.hidden = true;
+
+    document.title = "Product Not Found — Ankit Rathod";
+    if (!dialog.open) {
+      dialog.showModal();
+    }
+  }
+
+  function closeProductDetailModal({ clearUrl = true, scrollToCatalog = false } = {}) {
+    const dialog = $("#product-modal");
+    if (!clearUrl && dialog?.open) {
+      suppressProductModalHistoryReset = true;
+    }
+    if (dialog?.open) {
+      dialog.close();
+    }
+    if (scrollToCatalog) {
+      document.getElementById("packs")?.scrollIntoView({ behavior: "smooth" });
+    }
+  }
+
+  function handleDirectProductRoute({ fromPopstate = false } = {}) {
+    if (!catalogLoaded) return;
+    const { requested, key } = getRequestedProductParam();
+    if (!requested) {
+      if (fromPopstate) {
+        closeProductDetailModal({ clearUrl: false });
+        document.title = DEFAULT_PAGE_TITLE;
+      }
+      return;
+    }
+    const matched = findRequestedPublishedProduct(key);
+    if (matched) {
+      openProductDetailModal(matched);
+    } else {
+      openProductNotFoundModal();
     }
   }
 
@@ -867,6 +1028,52 @@
       if (submitBtn) submitBtn.disabled = false;
       freeForm?.elements?.email?.removeAttribute("aria-invalid");
       setDialogStatus($("#free-status"), "", false);
+    });
+
+    $("#product-modal")?.addEventListener("close", () => {
+      detailModalProduct = null;
+      if (suppressProductModalHistoryReset) {
+        suppressProductModalHistoryReset = false;
+        return;
+      }
+      document.title = DEFAULT_PAGE_TITLE;
+      const { requested } = getRequestedProductParam();
+      if (requested && window.history && typeof window.history.pushState === "function") {
+        window.history.pushState({ productModalClosed: true }, "", "/");
+      }
+    });
+
+    $("#product-modal-cta")?.addEventListener("click", () => {
+      const selected = detailModalProduct;
+      if (!selected) return;
+      closeProductDetailModal({ clearUrl: false });
+      if (selected.is_free || selected.price_paise === 0) {
+        window.StoreAnalytics?.trackSelectItem(selected, {
+          id: "direct_product_link",
+          name: "Direct Product Link",
+          index: 0
+        });
+        openFreeModal(selected);
+      } else {
+        window.StoreAnalytics?.trackSelectItem(selected, {
+          id: "direct_product_link",
+          name: "Direct Product Link",
+          index: 0
+        });
+        openCheckoutModal(selected);
+      }
+    });
+
+    $("#product-modal-notify")?.addEventListener("click", () => {
+      closeProductDetailModal({ clearUrl: true });
+    });
+
+    $("#product-modal-browse")?.addEventListener("click", () => {
+      closeProductDetailModal({ clearUrl: true, scrollToCatalog: true });
+    });
+
+    window.addEventListener("popstate", () => {
+      handleDirectProductRoute({ fromPopstate: true });
     });
 
     $$("[data-free]").forEach((btn) => {
