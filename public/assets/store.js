@@ -21,25 +21,30 @@
   let activeProduct = null;
   const turnstileWidgets = {
     newsletter: null,
-    free: null
+    free: null,
+    restore: null
   };
   const turnstileTokens = {
     newsletter: "",
-    free: ""
+    free: "",
+    restore: ""
   };
   const turnstileRenderSeq = {
     newsletter: 0,
-    free: 0
+    free: 0,
+    restore: 0
   };
   const turnstileErrorShown = {
     newsletter: false,
-    free: false
+    free: false,
+    restore: false
   };
   let turnstileLoaderPromise = null;
   let cashfreeLoaderPromise = null;
   let checkoutInFlight = false;
   let freeInFlight = false;
   let subscribeInFlight = false;
+  let restoreInFlight = false;
   let revealObserver = null;
   const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
   const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
@@ -49,6 +54,61 @@
   let catalogLoaded = false;
   let detailModalProduct = null;
   let suppressProductModalHistoryReset = false;
+  const purchasedEntitlementsByProductId = new Map();
+  let initialAccessToken = extractAccessTokenFromHash();
+
+  function extractAccessTokenFromHash() {
+    try {
+      let token = "";
+      if (window.location.hash) {
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ""));
+        token = hashParams.get("token") || "";
+        if (token) {
+          hashParams.delete("token");
+          const remainingHash = hashParams.toString();
+          const cleanUrl = `${window.location.pathname}${window.location.search}${remainingHash ? `#${remainingHash}` : ""}`;
+          window.history?.replaceState?.(null, "", cleanUrl);
+        }
+      }
+      if (token && /^[A-Za-z0-9_-]{32,128}$/.test(token)) {
+        return token;
+      }
+    } catch {
+      return "";
+    }
+    return "";
+  }
+
+  function formatExpiryDate(iso) {
+    if (!iso) return "7 days";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "7 days";
+    return d.toLocaleDateString("en-IN", {
+      day: "numeric",
+      month: "short",
+      year: "numeric"
+    });
+  }
+
+  function showAccessNotice(message, { isError = false, linkHref = "", linkText = "" } = {}) {
+    const box = $("#access-notice");
+    if (!box) return;
+    box.textContent = "";
+    box.classList.toggle("err", Boolean(isError));
+    if (!message) {
+      box.hidden = true;
+      return;
+    }
+    const p = el("p", "", message);
+    if (linkHref && linkText) {
+      const space = document.createTextNode(" ");
+      const a = el("a", "", linkText);
+      a.href = linkHref;
+      p.append(space, a);
+    }
+    box.append(p);
+    box.hidden = false;
+  }
 
   function formatInr(paise) {
     if (!Number.isFinite(paise) || paise <= 0) return "Free";
@@ -399,8 +459,42 @@
 
     const buy = el("div", "buy");
     const readyForDelivery = Boolean(product.has_file);
+    const entitlement = purchasedEntitlementsByProductId.get(product.id) || null;
 
-    if (!readyForDelivery) {
+    if (entitlement && entitlement.entitlement_status === "active" && readyForDelivery) {
+      const dlBtn = el("a", "btn", "Download");
+      dlBtn.href = `/api/download?product_id=${encodeURIComponent(product.id)}`;
+      dlBtn.setAttribute("download", product.slug || "digital-playbook");
+      dlBtn.setAttribute("aria-label", `Download ${product.name}`);
+      dlBtn.addEventListener("click", () => {
+        window.StoreAnalytics?.trackDownloadFallback({
+          slug: product.slug || "",
+          name: product.name || "Digital Playbook",
+          channel: "store_card"
+        });
+      });
+      const expNote = el("p", "access-meta", `Access until ${formatExpiryDate(entitlement.expires_at)}`);
+      buy.append(el("p", "price", "Purchased"), expNote, dlBtn);
+    } else if (entitlement && entitlement.entitlement_status === "expired") {
+      const expNote = el(
+        "p",
+        "access-meta is-expired",
+        "Your 7-day download access has expired. Please contact support if you need assistance."
+      );
+      const helpLink = el("a", "btn ghost", "Contact support");
+      helpLink.href = "/contact";
+      buy.append(el("p", "price", "Access Expired"), expNote, helpLink);
+    } else if (entitlement && entitlement.entitlement_status === "revoked") {
+      const revNote = el("p", "access-meta is-expired", "Access for this order has been revoked.");
+      const helpLink = el("a", "btn ghost", "Contact support");
+      helpLink.href = "/contact";
+      buy.append(el("p", "price", "Access Revoked"), revNote, helpLink);
+    } else if (entitlement && entitlement.entitlement_status === "exhausted") {
+      const exhNote = el("p", "access-meta is-expired", "Maximum download limit reached for this order.");
+      const helpLink = el("a", "btn ghost", "Contact support");
+      helpLink.href = "/contact";
+      buy.append(el("p", "price", "Limit Reached"), exhNote, helpLink);
+    } else if (!readyForDelivery) {
       const link = el("a", "btn ghost", "Notify me");
       link.href = "#newsletter";
       link.setAttribute("aria-label", `Notify me about ${product.name}`);
@@ -455,6 +549,116 @@
     grid.append(box);
   }
 
+  function renderProductsGrid({ immediateVisible = false } = {}) {
+    const grid = $("#products");
+    if (!grid || !catalogLoaded) return;
+    grid.textContent = "";
+    if (catalogProducts.length === 0) {
+      renderCatalogState(
+        "Library launching soon",
+        "New business playbooks are being prepared. Subscribe below to get notified first.",
+        false
+      );
+      return;
+    }
+
+    catalogProducts.forEach((p, idx) => {
+      const card = buildProductCard(p, idx);
+      if (immediateVisible) {
+        card.classList.add("in");
+      }
+      grid.append(card);
+    });
+    grid.classList.toggle("four", catalogProducts.length === 4);
+    if (!immediateVisible) {
+      observeReveals(grid);
+    }
+  }
+
+  function applyVerifiedEntitlement(ent) {
+    if (!ent?.product_id) return;
+    purchasedEntitlementsByProductId.set(ent.product_id, ent);
+    if (catalogLoaded) {
+      renderProductsGrid({ immediateVisible: true });
+      if (detailModalProduct && detailModalProduct.id === ent.product_id && $("#product-modal")?.open) {
+        openProductDetailModal(detailModalProduct);
+      }
+    }
+  }
+
+  async function redeemAccessToken(token) {
+    if (!token) return;
+    try {
+      const { requested, key } = getRequestedProductParam();
+      const redeemPayload = { token };
+      if (requested && key && SLUG_RE.test(key)) {
+        redeemPayload.product_slug = key;
+      }
+      const res = await fetch("/api/download?action=redeem", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(redeemPayload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.ok && data.entitlement) {
+        applyVerifiedEntitlement(data.entitlement);
+        showAccessNotice(
+          `Download access verified for ${data.entitlement.product_name || "your playbook"}. Available until ${formatExpiryDate(data.entitlement.expires_at)}.`,
+          {
+            linkHref: `/api/download?product_id=${encodeURIComponent(data.entitlement.product_id)}`,
+            linkText: "Download Now"
+          }
+        );
+      } else if (data.entitlement_status === "expired") {
+        if (data.entitlement) {
+          applyVerifiedEntitlement(data.entitlement);
+        }
+        showAccessNotice(
+          "Your 7-day download access has expired. Please contact support if you need assistance.",
+          { isError: true, linkHref: "/contact", linkText: "Contact support" }
+        );
+      } else if (data.error) {
+        showAccessNotice(data.error, { isError: true, linkHref: "/contact", linkText: "Contact support" });
+      }
+    } catch {
+      // Non-fatal; status check may still succeed
+    }
+  }
+
+  async function initCustomerEntitlements() {
+    if (initialAccessToken) {
+      const token = initialAccessToken;
+      initialAccessToken = "";
+      await redeemAccessToken(token);
+    }
+
+    try {
+      const res = await fetch("/api/download?action=status", {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" }
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      const list = Array.isArray(data.entitlements) ? data.entitlements : [];
+      if (list.length > 0) {
+        list.forEach((ent) => {
+          if (ent?.product_id) {
+            purchasedEntitlementsByProductId.set(ent.product_id, ent);
+          }
+        });
+        if (catalogLoaded) {
+          renderProductsGrid({ immediateVisible: true });
+          if (detailModalProduct && $("#product-modal")?.open) {
+            openProductDetailModal(detailModalProduct);
+          }
+        }
+      }
+    } catch {
+      // Non-fatal; unauthenticated catalog remains usable
+    }
+  }
+
   async function loadCatalog() {
     const grid = $("#products");
     if (!grid) return;
@@ -467,22 +671,7 @@
       catalogProducts = Array.isArray(data.products) ? data.products : [];
       catalogLoaded = true;
 
-      grid.textContent = "";
-      if (catalogProducts.length === 0) {
-        renderCatalogState(
-          "Library launching soon",
-          "New business playbooks are being prepared. Subscribe below to get notified first.",
-          false
-        );
-        handleDirectProductRoute();
-        return;
-      }
-
-      catalogProducts.forEach((p, idx) => {
-        grid.append(buildProductCard(p, idx));
-      });
-      grid.classList.toggle("four", catalogProducts.length === 4);
-      observeReveals(grid);
+      renderProductsGrid({ immediateVisible: false });
       handleDirectProductRoute();
 
       if (!catalogListTracked) {
@@ -560,7 +749,9 @@
     const title = $("#product-modal-title");
     const desc = $("#product-modal-desc");
     const price = $("#product-modal-price");
+    const accessMeta = $("#product-modal-access");
     const cta = $("#product-modal-cta");
+    const downloadLink = $("#product-modal-download");
     const notify = $("#product-modal-notify");
     if (!dialog || !body) return;
 
@@ -583,7 +774,56 @@
     if (desc) desc.textContent = product.description || "";
 
     const readyForDelivery = Boolean(product.has_file);
-    if (!readyForDelivery) {
+    const entitlement = purchasedEntitlementsByProductId.get(product.id) || null;
+    if (accessMeta) {
+      accessMeta.hidden = true;
+      accessMeta.textContent = "";
+      accessMeta.classList.remove("is-expired");
+    }
+    if (downloadLink) downloadLink.hidden = true;
+
+    if (entitlement && entitlement.entitlement_status === "active" && readyForDelivery) {
+      if (price) price.textContent = "Purchased";
+      if (accessMeta) {
+        accessMeta.textContent = `Download access active until ${formatExpiryDate(entitlement.expires_at)} (${Math.max(0, (entitlement.max_downloads || 5) - (entitlement.download_count || 0))} of ${entitlement.max_downloads || 5} downloads remaining).`;
+        accessMeta.hidden = false;
+      }
+      if (cta) cta.hidden = true;
+      if (downloadLink) {
+        downloadLink.href = `/api/download?product_id=${encodeURIComponent(product.id)}`;
+        downloadLink.textContent = "Download";
+        downloadLink.setAttribute("download", product.slug || "digital-playbook");
+        downloadLink.hidden = false;
+      }
+      if (notify) notify.hidden = true;
+    } else if (entitlement && entitlement.entitlement_status === "expired") {
+      if (price) price.textContent = "Access Expired";
+      if (accessMeta) {
+        accessMeta.textContent = "Your 7-day download access has expired. Please contact support if you need assistance.";
+        accessMeta.classList.add("is-expired");
+        accessMeta.hidden = false;
+      }
+      if (cta) cta.hidden = true;
+      if (notify) notify.hidden = true;
+    } else if (entitlement && entitlement.entitlement_status === "revoked") {
+      if (price) price.textContent = "Access Revoked";
+      if (accessMeta) {
+        accessMeta.textContent = "Download access for this order has been revoked.";
+        accessMeta.classList.add("is-expired");
+        accessMeta.hidden = false;
+      }
+      if (cta) cta.hidden = true;
+      if (notify) notify.hidden = true;
+    } else if (entitlement && entitlement.entitlement_status === "exhausted") {
+      if (price) price.textContent = "Download Limit Reached";
+      if (accessMeta) {
+        accessMeta.textContent = "Maximum download limit reached for this order. Please contact support if you need assistance.";
+        accessMeta.classList.add("is-expired");
+        accessMeta.hidden = false;
+      }
+      if (cta) cta.hidden = true;
+      if (notify) notify.hidden = true;
+    } else if (!readyForDelivery) {
       if (price) price.textContent = "Coming soon";
       if (cta) cta.hidden = true;
       if (notify) notify.hidden = false;
@@ -618,7 +858,9 @@
     const title = $("#product-modal-title");
     const desc = $("#product-modal-desc");
     const price = $("#product-modal-price");
+    const accessMeta = $("#product-modal-access");
     const cta = $("#product-modal-cta");
+    const downloadLink = $("#product-modal-download");
     const notify = $("#product-modal-notify");
     if (!dialog || !body) return;
 
@@ -631,7 +873,9 @@
       desc.textContent = "This product is unavailable, unpublished, or the link may be outdated.";
     }
     if (price) price.textContent = "";
+    if (accessMeta) accessMeta.hidden = true;
     if (cta) cta.hidden = true;
+    if (downloadLink) downloadLink.hidden = true;
     if (notify) notify.hidden = true;
 
     document.title = "Product Not Found — Ankit Rathod";
@@ -762,6 +1006,7 @@
 
       const orderRes = await fetch("/api/create-order", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
           product_id: activeProduct.id,
@@ -823,6 +1068,7 @@
 
         const verifyRes = await fetch("/api/verify-payment", {
           method: "POST",
+          credentials: "same-origin",
           headers: { "Content-Type": "application/json", Accept: "application/json" },
           body: JSON.stringify({
             order_id: orderData.order_id
@@ -831,6 +1077,16 @@
         const verifyData = await verifyRes.json().catch(() => ({}));
 
         if (verifyRes.ok && verifyData.status === "paid") {
+          applyVerifiedEntitlement({
+            product_id: verifyData.product_id || activeProduct.id,
+            product_slug: verifyData.product_slug || activeProduct.slug,
+            product_name: verifyData.product_name || activeProduct.name,
+            paid_at: verifyData.paid_at || null,
+            expires_at: verifyData.expires_at || null,
+            entitlement_status: verifyData.entitlement_status || "active",
+            max_downloads: verifyData.max_downloads || 5,
+            download_count: verifyData.download_count || 0
+          });
           sessionStorage.setItem("ar_order_receipt", JSON.stringify(verifyData));
           window.location.href = "/success";
           return;
@@ -898,6 +1154,7 @@
     try {
       const res = await fetch("/api/claim-free", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({
           product_id: activeProduct.id,
@@ -912,6 +1169,16 @@
         throw new Error(data.error || "Could not prepare your download.");
       }
 
+      applyVerifiedEntitlement({
+        product_id: data.product_id || activeProduct.id,
+        product_slug: data.product_slug || activeProduct.slug,
+        product_name: data.product_name || activeProduct.name,
+        paid_at: data.paid_at || null,
+        expires_at: data.expires_at || null,
+        entitlement_status: data.entitlement_status || "active",
+        max_downloads: data.max_downloads || 5,
+        download_count: data.download_count || 0
+      });
       sessionStorage.setItem("ar_order_receipt", JSON.stringify(data));
       window.location.href = "/success";
     } catch (err) {
@@ -1076,6 +1343,13 @@
       handleDirectProductRoute({ fromPopstate: true });
     });
 
+    window.addEventListener("hashchange", () => {
+      const nextToken = extractAccessTokenFromHash();
+      if (nextToken) {
+        redeemAccessToken(nextToken);
+      }
+    });
+
     $$("[data-free]").forEach((btn) => {
       btn.addEventListener("click", (e) => {
         e.preventDefault();
@@ -1097,6 +1371,109 @@
 
     $("#checkout-form")?.addEventListener("submit", handleCheckoutSubmit);
     $("#free-form")?.addEventListener("submit", handleFreeSubmit);
+
+    $("#product-modal-download")?.addEventListener("click", () => {
+      if (!detailModalProduct) return;
+      window.StoreAnalytics?.trackDownloadFallback({
+        slug: detailModalProduct.slug || "",
+        name: detailModalProduct.name || "Digital Playbook",
+        channel: "product_modal"
+      });
+    });
+
+    $("#open-restore-btn")?.addEventListener("click", () => {
+      const dialog = $("#restore-modal");
+      const form = $("#restore-form");
+      const status = $("#restore-status");
+      if (!dialog || !form) return;
+      setDialogStatus(status, "", false);
+      form.elements.email?.removeAttribute("aria-invalid");
+      form.elements.order_reference?.removeAttribute("aria-invalid");
+      const submitBtn = form.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = false;
+      if (!dialog.open) dialog.showModal();
+      renderTurnstileWidget("restore-turnstile", "restore", {
+        dialog,
+        statusSelector: "#restore-status"
+      });
+    });
+
+    $("#restore-modal")?.addEventListener("close", () => {
+      restoreInFlight = false;
+      clearTurnstileWidget("restore", "restore-turnstile");
+      const form = $("#restore-form");
+      const submitBtn = form?.querySelector('button[type="submit"]');
+      if (submitBtn) submitBtn.disabled = false;
+      setDialogStatus($("#restore-status"), "", false);
+    });
+
+    $("#restore-form")?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (restoreInFlight) return;
+      const form = event.currentTarget;
+      const emailInput = form.elements.email;
+      const refInput = form.elements.order_reference;
+      const status = $("#restore-status");
+      const btn = form.querySelector('button[type="submit"]');
+      const emailVal = emailInput?.value.trim() || "";
+      const refVal = refInput?.value.trim() || "";
+
+      if (!emailVal || !emailInput?.validity.valid) {
+        emailInput?.setAttribute("aria-invalid", "true");
+        setDialogStatus(status, "Enter a valid email address, like name@example.com.", true);
+        emailInput?.focus();
+        return;
+      }
+      if (!/^[A-Za-z0-9_-]{3,120}$/.test(refVal)) {
+        emailInput.removeAttribute("aria-invalid");
+        refInput?.setAttribute("aria-invalid", "true");
+        setDialogStatus(status, "Enter a valid order or payment reference from your receipt.", true);
+        refInput?.focus();
+        return;
+      }
+
+      const token = getTurnstileToken("restore", "restore-turnstile");
+      if (runtimeConfig.turnstileSiteKey && !token) {
+        setDialogStatus(status, "Please complete the verification check first.", true);
+        return;
+      }
+
+      emailInput.removeAttribute("aria-invalid");
+      refInput.removeAttribute("aria-invalid");
+      setDialogStatus(status, "Checking your purchase details…", false);
+      restoreInFlight = true;
+      if (btn) btn.disabled = true;
+
+      try {
+        const res = await fetch("/api/download?action=restore-access", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            email: emailVal,
+            order_reference: refVal,
+            turnstile_token: token || "dev-unconfigured"
+          })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          throw new Error(data.error || "Unable to verify request.");
+        }
+        resetTurnstile("restore");
+        setDialogStatus(
+          status,
+          data.message ||
+            "If an active purchase matches those details, a download link has been sent to your email.",
+          false
+        );
+      } catch (err) {
+        resetTurnstile("restore");
+        setDialogStatus(status, err.message || "Unable to process request.", true);
+      } finally {
+        restoreInFlight = false;
+        if (btn) btn.disabled = false;
+      }
+    });
   }
 
   function initConfig() {
@@ -1138,5 +1515,6 @@
     initNewsletterForm();
     initConfig();
     loadCatalog();
+    initCustomerEntitlements();
   });
 })();

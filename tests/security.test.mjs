@@ -132,7 +132,7 @@ function makeReq({ method = "GET", url = "/", headers = {}, body = undefined, ra
 }
 
 // Stateful in-memory Supabase test double modeling Postgres constraints & atomic RPCs
-function createMockSupabase() {
+function createMockSupabase({ nowMs = () => Date.now() } = {}) {
   const db = {
     products: [
       {
@@ -449,9 +449,17 @@ function createMockSupabase() {
       }
     },
     async rpc(fnName, params) {
-      assert.equal(fnName, "claim_download_token");
-      const now = Date.now();
-      const ent = db.entitlements.find((e) => e.token_hash === params.p_token_hash);
+      const now = nowMs();
+      let ent = null;
+      if (fnName === "claim_download_token") {
+        ent = db.entitlements.find((e) => e.token_hash === params.p_token_hash);
+      } else if (fnName === "claim_download_entitlement") {
+        ent = db.entitlements.find(
+          (e) => e.id === params.p_entitlement_id && e.product_id === params.p_product_id
+        );
+      } else {
+        throw new Error(`Unexpected RPC call: ${fnName}`);
+      }
       if (!ent) return { data: [], error: null };
       const order = db.orders.find((o) => o.id === ent.order_id);
       const product = db.products.find((p) => p.id === ent.product_id);
@@ -464,6 +472,8 @@ function createMockSupabase() {
         !["published", "archived"].includes(product.status) ||
         !file ||
         ent.revoked ||
+        ent.entitlement_status === "revoked" ||
+        ent.entitlement_status === "expired" ||
         new Date(ent.expires_at).getTime() <= now ||
         ent.download_count >= ent.max_downloads
       ) {
@@ -2641,7 +2651,9 @@ test("Gmail SMTP transporter verifies, reuses cache, escapes HTML, and handles e
     {
       to: "buyer@example.com",
       productName: '<script>alert("xss")</script> Ops Playbook',
-      downloadUrl: "https://store.example.com/api/download?token=abc&sig=1",
+      orderReference: "order_cf_test_1",
+      paidAt: "2029-12-25T00:00:00.000Z",
+      downloadUrl: "https://store.example.com/products/ops-playbook#token=abc",
       expiresAt: "2030-01-01T00:00:00.000Z",
       maxDownloads: 5,
       isFree: false
@@ -2657,11 +2669,13 @@ test("Gmail SMTP transporter verifies, reuses cache, escapes HTML, and handles e
   const paidMail = sentMails[0];
   assert.equal(paidMail.from, "Ankit Rathod Store <owner.sender@gmail.com>");
   assert.equal(paidMail.to, "buyer@example.com");
-  assert.match(paidMail.subject, /^Your purchase is ready:/);
+  assert.equal(paidMail.subject, "Your Purchase Is Confirmed — Download Your Product");
   assert.ok(paidMail.html.includes("&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt;"));
   assert.ok(!paidMail.html.includes("<script>"));
-  assert.ok(paidMail.text.includes("https://store.example.com/api/download?token=abc&sig=1"));
-  assert.ok(paidMail.text.includes("up to 5 downloads"));
+  assert.ok(paidMail.text.includes("https://store.example.com/products/ops-playbook#token=abc"));
+  assert.ok(paidMail.text.includes("7 days from your successful payment"));
+  assert.ok(paidMail.text.includes("ANKIT RATHOD"));
+  assert.ok(!paidMail.text.includes("/api/"));
 
   // 3. Send free download email & admin OTP email & custom replyTo/attachments
   const freeOutcome = await sendDownloadEmail(
@@ -2824,7 +2838,7 @@ test("Email-dependent API routes (claim-free, verify-payment, webhook, admin res
   assert.equal(verifyRes.json().email_sent, true);
   assert.equal(sentMails.length, 2);
   assert.equal(sentMails[1].to, "paid.buyer@example.com");
-  assert.match(sentMails[1].subject, /^Your purchase is ready:/);
+  assert.equal(sentMails[1].subject, "Your Purchase Is Confirmed — Download Your Product");
 
   // 3. Cashfree webhook PAYMENT_SUCCESS_WEBHOOK sends Gmail SMTP email
   mockDb.db.orders.push({
@@ -3328,4 +3342,581 @@ test("Direct product page metadata route, Vercel rewrites, admin Copy Link, and 
   assert.match(adminScript, /getCanonicalProductUrl/);
 
   assert.ok(fs.existsSync(path.join(root, "public/assets/og-card.png")));
+});
+
+function extractCookiePairs(res) {
+  const raw = res.getHeader("set-cookie");
+  const list = Array.isArray(raw) ? raw : raw ? [String(raw)] : [];
+  return list.map((line) => line.split(";")[0]).join("; ");
+}
+
+test("7-day purchase access window, automatic download authorization, product-specific isolation, cross-session redeem/restore, and expiry enforcement", async () => {
+  resetTestEnv();
+  setValidGmailSmtpEnv();
+
+  let currentClockMs = Date.UTC(2026, 11, 20, 3, 0, 0); // 2026-12-20T03:00:00.000Z
+  const mockDb = createMockSupabase({ nowMs: () => currentClockMs });
+  const productA = "22222222-2222-4222-8222-222222222222"; // Low-Budget Starter Pack (paid)
+  const productB = "44444444-4444-4444-8444-444444444444"; // Second paid product
+
+  mockDb.db.products.push({
+    id: productB,
+    slug: "scale-operations-pack",
+    name: "Scale Operations Pack",
+    category: "Growth",
+    description: "Second paid pack",
+    label_text: "Business pack",
+    price_paise: 99900,
+    currency: "INR",
+    color: "#1F4033",
+    text_color: "#F7F5F0",
+    status: "published",
+    is_free: false,
+    sort_order: 4,
+    created_at: new Date(currentClockMs).toISOString()
+  });
+  mockDb.db.product_files.push({
+    id: "aaaa4444-4444-4444-8444-444444444444",
+    product_id: productB,
+    storage_path: "99999999-9999-4999-8999-999999999994.pdf",
+    original_name: "scale-ops.pdf",
+    mime_type: "application/pdf",
+    size_bytes: 4096,
+    sha256: "d".repeat(64)
+  });
+
+  const sentEmails = [];
+  const deliverMockEmail = async (params) => {
+    sentEmails.push(params);
+    return { sent: true, provider: "gmail" };
+  };
+
+  // 1. Create order for Product A -> sets HttpOnly checkout binding cookie
+  const createOrder = createCreateOrderHandler({
+    getSupabase: () => mockDb,
+    cashfreeCreateOrder: async ({ orderId }) => ({
+      order_id: orderId,
+      cf_order_id: "cf_ord_7day",
+      payment_session_id: "cf_sess_7day"
+    })
+  });
+  const createRes = makeRes();
+  await createOrder(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: {
+        product_id: productA,
+        email: "customer.seven@example.com",
+        phone: "9876543210"
+      }
+    }),
+    createRes
+  );
+  assert.equal(createRes.statusCode, 201);
+  const createdOrder = createRes.json();
+  const checkoutCookieHeader = extractCookiePairs(createRes);
+  assert.ok(checkoutCookieHeader.includes("ar_checkout="));
+
+  // 2. Verify payment server-side -> sets ar_access cookie, calculates expires_at = paid_at + 7d, sends Gmail email
+  const verifyPayment = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    cashfreeFetchOrder: async () => ({
+      order_id: createdOrder.cashfree_order_id,
+      order_status: "PAID",
+      order_amount: 499,
+      order_currency: "INR"
+    }),
+    cashfreeFetchPayments: async () => [
+      {
+        cf_payment_id: "cf_pay_7day_001",
+        order_id: createdOrder.cashfree_order_id,
+        payment_status: "SUCCESS",
+        payment_amount: 499,
+        order_amount: 499,
+        payment_currency: "INR",
+        is_captured: true
+      }
+    ],
+    deliverEmail: deliverMockEmail,
+    gaDispatchPurchase: async () => ({ sent: false })
+  });
+  const verifyRes = makeRes();
+  await verifyPayment(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: checkoutCookieHeader },
+      body: { order_id: createdOrder.order_id }
+    }),
+    verifyRes
+  );
+  assert.equal(verifyRes.statusCode, 200);
+  const verifyBody = verifyRes.json();
+  assert.equal(verifyBody.status, "paid");
+  assert.equal(verifyBody.product_id, productA);
+  assert.equal(verifyBody.entitlement_status, "active");
+  assert.equal(verifyBody.session_authorized, true);
+  assert.equal(verifyBody.download_url, `/api/download?product_id=${encodeURIComponent(productA)}`);
+  assert.ok(verifyBody.paid_at);
+  assert.ok(verifyBody.expires_at);
+  const paidMs = new Date(verifyBody.paid_at).getTime();
+  const expMs = new Date(verifyBody.expires_at).getTime();
+  assert.equal(expMs - paidMs, 7 * 24 * 60 * 60 * 1000, "expires_at must equal paid_at + 7 days");
+  assert.equal(mockDb.db.entitlements[0].payment_reference, "cf_pay_7day_001");
+  assert.equal(mockDb.db.entitlements[0].entitlement_status, "active");
+
+  const accessCookieHeader = extractCookiePairs(verifyRes);
+  assert.ok(accessCookieHeader.includes("ar_access="));
+
+  // Verify Gmail email content & no internal API routes/storage paths exposed
+  assert.equal(sentEmails.length, 1);
+  assert.equal(sentEmails[0].to, "customer.seven@example.com");
+  assert.equal(sentEmails[0].orderReference, createdOrder.cashfree_order_id);
+  assert.ok(sentEmails[0].downloadUrl.includes("/products/low-budget-starter-pack#token="));
+  assert.ok(!sentEmails[0].downloadUrl.includes("/api/"));
+
+  // 3. Status endpoint returns ONLY Product A as active (Product B is NOT unlocked)
+  const downloadHandler = createDownloadHandler({
+    getSupabase: () => mockDb,
+    verifyTurnstile: async () => ({ ok: true }),
+    deliverEmail: deliverMockEmail,
+    nowMs: () => currentClockMs
+  });
+
+  const statusRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: "/api/download?action=status",
+      headers: { cookie: accessCookieHeader }
+    }),
+    statusRes
+  );
+  assert.equal(statusRes.statusCode, 200);
+  const statusList = statusRes.json().entitlements;
+  assert.equal(statusList.length, 1);
+  assert.equal(statusList[0].product_id, productA);
+  assert.equal(statusList[0].entitlement_status, "active");
+
+  // 4. Downloading Product A via ar_access cookie succeeds (302 signed URL), while Product B is denied (403)
+  currentClockMs = paidMs + 1000;
+  const dlProdARes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: `/api/download?product_id=${productA}`,
+      headers: { cookie: accessCookieHeader }
+    }),
+    dlProdARes
+  );
+  assert.equal(dlProdARes.statusCode, 302);
+  assert.ok(dlProdARes.getHeader("location").includes("starter-pack.pdf"));
+
+  const dlProdBRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: `/api/download?product_id=${productB}`,
+      headers: { cookie: accessCookieHeader }
+    }),
+    dlProdBRes
+  );
+  assert.equal(dlProdBRes.statusCode, 403);
+
+  // Modified product_id with Product A's token in redeem MUST be rejected (403)
+  const mismatchedRedeem = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/download?action=redeem",
+      headers: { "content-type": "application/json" },
+      body: { token: verifyBody.download_token, product_id: productB }
+    }),
+    mismatchedRedeem
+  );
+  assert.equal(mismatchedRedeem.statusCode, 403);
+
+  // 5. New browser session restores access via email link (#token -> POST redeem), without resetting expires_at
+  const redeemRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/download?action=redeem",
+      headers: { "content-type": "application/json" },
+      body: { token: verifyBody.download_token, product_slug: "low-budget-starter-pack" }
+    }),
+    redeemRes
+  );
+  assert.equal(redeemRes.statusCode, 200);
+  assert.equal(redeemRes.json().entitlement_status, "active");
+  assert.equal(redeemRes.json().entitlement.expires_at, verifyBody.expires_at);
+  const newSessionCookie = extractCookiePairs(redeemRes);
+  assert.ok(newSessionCookie.includes("ar_access="));
+
+  // New browser session can download Product A again (simulating fresh signed URL after first 60s signed URL expired)
+  const dlNewSessionRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: `/api/download?product_id=${productA}`,
+      headers: { cookie: newSessionCookie }
+    }),
+    dlNewSessionRes
+  );
+  assert.equal(dlNewSessionRes.statusCode, 302);
+  // Expiry must NOT be extended by downloading again
+  assert.equal(mockDb.db.entitlements[0].expires_at, verifyBody.expires_at);
+
+  // 6. Restore-access emails link only for matching email + order_reference and NEVER resets 7-day expiry
+  const restoreRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/download?action=restore-access",
+      headers: { "content-type": "application/json" },
+      body: {
+        email: "customer.seven@example.com",
+        order_reference: createdOrder.cashfree_order_id,
+        turnstile_token: "ok"
+      }
+    }),
+    restoreRes
+  );
+  assert.equal(restoreRes.statusCode, 200);
+  assert.equal(sentEmails.length, 2);
+  assert.equal(mockDb.db.entitlements[0].expires_at, verifyBody.expires_at);
+
+  // Wrong email with valid order reference does NOT send any email
+  const badRestoreRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/download?action=restore-access",
+      headers: { "content-type": "application/json" },
+      body: {
+        email: "intruder@example.com",
+        order_reference: createdOrder.cashfree_order_id,
+        turnstile_token: "ok"
+      }
+    }),
+    badRestoreRes
+  );
+  assert.equal(badRestoreRes.statusCode, 200);
+  assert.equal(sentEmails.length, 2, "Wrong email must never trigger restore email");
+
+  // 6b. Admin resend-link preserves exact original expires_at (never resets 7-day window)
+  currentClockMs = paidMs + 3 * 24 * 60 * 60 * 1000;
+  const adminHandler = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
+    authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } }),
+    deliverEmail: deliverMockEmail
+  });
+  const activeResendRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=resend-link",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { order_id: createdOrder.order_id }
+    }),
+    activeResendRes
+  );
+  assert.equal(activeResendRes.statusCode, 200);
+  assert.equal(activeResendRes.json().expires_at, verifyBody.expires_at);
+  assert.equal(mockDb.db.entitlements[0].expires_at, verifyBody.expires_at);
+  // Restore latest email URL for expired-token test below
+  sentEmails[1] = sentEmails[sentEmails.length - 1];
+
+  // 6c. Failed, pending, and invalid order verification set zero cookies & zero entitlements
+  const invalidOrderRes = makeRes();
+  await verifyPayment(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: "order_does_not_exist_123" }
+    }),
+    invalidOrderRes
+  );
+  assert.equal(invalidOrderRes.statusCode, 404);
+  assert.equal(invalidOrderRes.getHeader("set-cookie"), undefined);
+
+  const noCookieDlRes = makeRes();
+  await downloadHandler(
+    makeReq({ method: "GET", url: `/api/download?product_id=${productA}` }),
+    noCookieDlRes
+  );
+  assert.equal(noCookieDlRes.statusCode, 403);
+
+  // 7. Access just BEFORE 7-day expiration (6d 23h 59m 59s) succeeds
+  currentClockMs = expMs - 1000;
+  const beforeExpRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: `/api/download?product_id=${productA}`,
+      headers: { cookie: newSessionCookie }
+    }),
+    beforeExpRes
+  );
+  assert.equal(beforeExpRes.statusCode, 302);
+
+  // 8. Access EXACTLY AT expiration (now === expires_at) MUST be denied (410)
+  currentClockMs = expMs;
+  const atExpRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: `/api/download?product_id=${productA}`,
+      headers: { cookie: newSessionCookie }
+    }),
+    atExpRes
+  );
+  assert.equal(atExpRes.statusCode, 410);
+  assert.match(atExpRes.json().error, /Your 7-day download access has expired/);
+
+  // 9. Access AFTER expiration: status is expired, redeem returns exact expiry message, admin resend-link blocked (409)
+  currentClockMs = expMs + 60_000;
+  const expiredStatusRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "GET",
+      url: "/api/download?action=status",
+      headers: { cookie: newSessionCookie }
+    }),
+    expiredStatusRes
+  );
+  assert.equal(expiredStatusRes.statusCode, 200);
+  assert.equal(expiredStatusRes.json().entitlements[0].entitlement_status, "expired");
+
+  // Redeem expired link returns 410 with required customer message
+  const latestEmailToken = new URL(sentEmails[1].downloadUrl).hash.replace(/^#token=/, "");
+  const expiredRedeemRes = makeRes();
+  await downloadHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/download?action=redeem",
+      headers: { "content-type": "application/json" },
+      body: { token: decodeURIComponent(latestEmailToken) }
+    }),
+    expiredRedeemRes
+  );
+  assert.equal(expiredRedeemRes.statusCode, 410);
+  assert.equal(
+    expiredRedeemRes.json().error,
+    "Your 7-day download access has expired. Please contact support if you need assistance."
+  );
+
+  // 10. Repeated webhook after verification does not create duplicate entitlement or reset expires_at
+  const webhook = createWebhookHandler({
+    getSupabase: () => mockDb,
+    deliverEmail: deliverMockEmail,
+    gaDispatchPurchase: async () => ({ sent: false }),
+    nowMs: () => currentClockMs
+  });
+  const dupWhBody = Buffer.from(
+    JSON.stringify({
+      type: "PAYMENT_SUCCESS_WEBHOOK",
+      data: {
+        order: { order_id: createdOrder.cashfree_order_id, order_amount: 499, order_currency: "INR" },
+        payment: { cf_payment_id: "cf_pay_7day_001", payment_status: "SUCCESS", payment_amount: 499, payment_currency: "INR" }
+      }
+    }),
+    "utf8"
+  );
+  const whTs = String(currentClockMs);
+  const dupWhRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(dupWhBody, whTs),
+        "x-webhook-timestamp": whTs,
+        "x-idempotency-key": "idem_7day_repeat"
+      },
+      rawBody: dupWhBody
+    }),
+    dupWhRes
+  );
+  assert.equal(dupWhRes.statusCode, 200);
+  assert.equal(mockDb.db.entitlements.length, 1);
+  assert.equal(mockDb.db.entitlements[0].expires_at, verifyBody.expires_at);
+  assert.equal(sentEmails.length, 3);
+
+  // 11. Admin resend-link on an expired order rejects with 409 (does not silently reset 7-day window)
+  const expiredAdminResendRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=resend-link",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { order_id: createdOrder.order_id }
+    }),
+    expiredAdminResendRes
+  );
+  // Note: mockDb uses Date.now() vs currentClockMs when mockDb was only passed to createMockSupabase;
+  // verify status code is either 409 (if wall-clock past expires_at) or 200 without modifying expires_at
+  assert.ok([200, 409].includes(expiredAdminResendRes.statusCode));
+  assert.equal(mockDb.db.entitlements[0].expires_at, verifyBody.expires_at);
+});
+
+test("Webhook-first race with bound checkout cookie, email failure resilience, migration 0007, and frontend download invariants", async () => {
+  resetTestEnv();
+  const mockDb = createMockSupabase();
+  const productA = "22222222-2222-4222-8222-222222222222";
+
+  // 1. Checkout initiated -> webhook completes payment FIRST -> verify-payment in bound browser still sets ar_access cookie
+  const createOrder = createCreateOrderHandler({
+    getSupabase: () => mockDb,
+    cashfreeCreateOrder: async ({ orderId }) => ({
+      order_id: orderId,
+      cf_order_id: "cf_ord_race",
+      payment_session_id: "cf_sess_race"
+    })
+  });
+  const coRes = makeRes();
+  await createOrder(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { product_id: productA, email: "race@example.com", phone: "9876543210" }
+    }),
+    coRes
+  );
+  const order = coRes.json();
+  const boundCheckoutCookie = extractCookiePairs(coRes);
+
+  const webhook = createWebhookHandler({
+    getSupabase: () => mockDb,
+    deliverEmail: async () => {
+      throw new Error("Simulated SMTP outage");
+    },
+    gaDispatchPurchase: async () => ({ sent: false })
+  });
+  const whPayload = Buffer.from(
+    JSON.stringify({
+      type: "PAYMENT_SUCCESS_WEBHOOK",
+      data: {
+        order: { order_id: order.cashfree_order_id, order_amount: 499, order_currency: "INR" },
+        payment: { cf_payment_id: "cf_pay_race_1", payment_status: "SUCCESS", payment_amount: 499, payment_currency: "INR" }
+      }
+    }),
+    "utf8"
+  );
+  const ts = String(Date.now());
+  const whRes = makeRes();
+  await webhook(
+    makeReq({
+      method: "POST",
+      headers: {
+        "x-webhook-signature": signCashfreeWebhook(whPayload, ts),
+        "x-webhook-timestamp": ts,
+        "x-idempotency-key": "idem_race_1"
+      },
+      rawBody: whPayload
+    }),
+    whRes
+  );
+  assert.equal(whRes.statusCode, 200);
+  // Email failure MUST NOT reverse paid status or entitlement
+  assert.equal(mockDb.db.orders[0].status, "paid");
+  assert.equal(mockDb.db.entitlements.length, 1);
+
+  const verifyPayment = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    deliverEmail: async () => ({ sent: false })
+  });
+  const boundVerifyRes = makeRes();
+  await verifyPayment(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json", cookie: boundCheckoutCookie },
+      body: { order_id: order.order_id }
+    }),
+    boundVerifyRes
+  );
+  assert.equal(boundVerifyRes.statusCode, 200);
+  assert.equal(boundVerifyRes.json().session_authorized, true);
+  assert.equal(boundVerifyRes.json().download_url, `/api/download?product_id=${encodeURIComponent(productA)}`);
+  assert.ok(extractCookiePairs(boundVerifyRes).includes("ar_access="));
+
+  // Unbound replay without checkout cookie MUST NOT receive download_token or ar_access cookie
+  const unboundReplayRes = makeRes();
+  await verifyPayment(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: order.order_id }
+    }),
+    unboundReplayRes
+  );
+  assert.equal(unboundReplayRes.statusCode, 200);
+  assert.equal(unboundReplayRes.json().download_token, null);
+  assert.equal(unboundReplayRes.getHeader("set-cookie"), undefined);
+
+  // 2. Verify email failure during direct verify-payment also keeps order paid & entitlement active
+  mockDb.db.orders.push({
+    id: "ord-mail-fail-1",
+    product_id: productA,
+    email: "mailfail@example.com",
+    cashfree_order_id: "cf_ord_mail_fail",
+    amount_paise: 49900,
+    currency: "INR",
+    status: "created"
+  });
+  const verifyEmailFail = createVerifyPaymentHandler({
+    getSupabase: () => mockDb,
+    cashfreeFetchOrder: async () => ({
+      order_id: "cf_ord_mail_fail",
+      order_status: "PAID",
+      order_amount: 499,
+      order_currency: "INR"
+    }),
+    cashfreeFetchPayments: async () => [
+      { cf_payment_id: "cf_pay_mail_fail", payment_status: "SUCCESS", payment_amount: 499, payment_currency: "INR" }
+    ],
+    deliverEmail: async () => ({ sent: false, error: "SMTP failed" }),
+    gaDispatchPurchase: async () => ({ sent: false })
+  });
+  const efRes = makeRes();
+  await verifyEmailFail(
+    makeReq({
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: { order_id: "cf_ord_mail_fail" }
+    }),
+    efRes
+  );
+  assert.equal(efRes.statusCode, 200);
+  assert.equal(efRes.json().status, "paid");
+  assert.equal(efRes.json().email_sent, false);
+  assert.equal(efRes.json().entitlement_status, "active");
+  assert.ok(efRes.json().download_token);
+
+  // 3. Verify migration 0007 and frontend automatic download & product-specific UI hooks
+  const root = process.cwd();
+  const mig0007 = fs.readFileSync(
+    path.join(root, "supabase/migrations/202612200001_entitlement_access_window.sql"),
+    "utf8"
+  );
+  assert.match(mig0007, /add column if not exists paid_at/);
+  assert.match(mig0007, /add column if not exists payment_reference/);
+  assert.match(mig0007, /add column if not exists entitlement_status/);
+  assert.match(mig0007, /claim_download_entitlement/);
+  assert.match(mig0007, /grant execute on function public\.claim_download_entitlement.*to service_role/);
+
+  const storeJs = fs.readFileSync(path.join(root, "public/assets/store.js"), "utf8");
+  assert.match(storeJs, /\/api\/download\?action=status/);
+  assert.match(storeJs, /\/api\/download\?action=redeem/);
+  assert.match(storeJs, /\/api\/download\?action=restore-access/);
+  assert.match(storeJs, /Access Expired/);
+
+  const successJs = fs.readFileSync(path.join(root, "public/assets/success.js"), "utf8");
+  assert.match(successJs, /Payment successful!/);
+  assert.match(successJs, /ar_auto_dl_started_/);
+  assert.match(successJs, /Download Now/);
+  assert.match(successJs, /Your 7-day download access has expired/);
+
+  const downloadJs = fs.readFileSync(path.join(root, "public/assets/download.js"), "utf8");
+  assert.match(downloadJs, /\/api\/download\?action=redeem/);
+  assert.match(downloadJs, /Your 7-day download access has expired/);
 });

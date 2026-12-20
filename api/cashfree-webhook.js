@@ -1,7 +1,7 @@
 import crypto from "node:crypto";
 import { rupeesToPaise, verifyCashfreeWebhookSignature } from "./_lib/cashfree.js";
 import { sendDownloadEmail } from "./_lib/email.js";
-import { issueEntitlementIfAbsent } from "./_lib/entitlements.js";
+import { buildCustomerProductAccessUrl, isMissingEntitlementColumnError, issueEntitlementIfAbsent } from "./_lib/entitlements.js";
 import { getEnv, requireEnvValue } from "./_lib/env.js";
 import { dispatchGa4OrderPurchase, dispatchGa4OrderRefund } from "./_lib/ga4.js";
 import {
@@ -144,16 +144,19 @@ export function createWebhookHandler({
           return sendJson(res, 200, { ok: true, ignored: "already_refunded" });
         }
 
+        const paidAtIso = new Date().toISOString();
+        const paymentRef = String(payment.cf_payment_id);
+
         const { data: updatedOrder, error: updateErr } = await supabase
           .from("orders")
           .update({
             status: "paid",
-            cashfree_payment_id: String(payment.cf_payment_id),
-            paid_at: new Date().toISOString()
+            cashfree_payment_id: paymentRef,
+            paid_at: paidAtIso
           })
           .eq("id", order.id)
           .in("status", ["created", "failed"])
-          .select("id")
+          .select("id, paid_at")
           .maybeSingle();
 
         if (updateErr && updateErr.code !== "23505") {
@@ -161,22 +164,27 @@ export function createWebhookHandler({
         }
 
         if (updatedOrder) {
+          const effectivePaidAt = updatedOrder.paid_at || paidAtIso;
           const issued = await issueEntitlementIfAbsent({
             supabase,
             orderId: order.id,
             productId: order.product_id,
+            paidAt: effectivePaidAt,
+            paymentReference: paymentRef,
             env
           });
 
           if (issued.created) {
             const prod = Array.isArray(order.products) ? order.products[0] : order.products;
             const baseUrl = env.siteUrl || `https://${req.headers?.host || "localhost"}`;
-            const downloadUrl = `${baseUrl}/api/download?token=${encodeURIComponent(issued.rawToken)}`;
+            const downloadUrl = buildCustomerProductAccessUrl(baseUrl, prod?.slug, issued.rawToken);
             await Promise.allSettled([
               deliverEmail(
                 {
                   to: order.email,
                   productName: prod?.name || "Digital Playbook",
+                  orderReference: cfOrder.order_id || order.id,
+                  paidAt: effectivePaidAt,
                   downloadUrl,
                   expiresAt: issued.expiresAt,
                   maxDownloads: issued.maxDownloads,
@@ -245,10 +253,17 @@ export function createWebhookHandler({
             .update({ status: "refunded" })
             .eq("id", targetOrder.id);
 
-          await supabase
+          let { error: revokeErr } = await supabase
             .from("entitlements")
-            .update({ revoked: true })
+            .update({ revoked: true, entitlement_status: "revoked" })
             .eq("order_id", targetOrder.id);
+
+          if (revokeErr && isMissingEntitlementColumnError(revokeErr)) {
+            await supabase
+              .from("entitlements")
+              .update({ revoked: true })
+              .eq("order_id", targetOrder.id);
+          }
 
           await gaDispatchRefund({
             supabase,

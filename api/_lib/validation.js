@@ -84,6 +84,23 @@ export const downloadTokenSchema = z
   .max(128)
   .regex(/^[A-Za-z0-9_-]+$/);
 
+export const redeemAccessSchema = z.object({
+  token: downloadTokenSchema,
+  product_id: uuidSchema.optional(),
+  product_slug: slugSchema.optional()
+});
+
+export const restoreAccessSchema = z.object({
+  email: emailSchema,
+  order_reference: z
+    .string()
+    .trim()
+    .min(3, "Enter your order or payment reference.")
+    .max(120, "Order reference is too long.")
+    .regex(/^[A-Za-z0-9_-]{3,120}$/, "Enter a valid order or payment reference."),
+  turnstile_token: z.string().trim().min(1, "Complete the verification challenge.").max(4096)
+});
+
 export const adminProductInputSchema = z.object({
   name: z.string().trim().min(1).max(140),
   slug: slugSchema,

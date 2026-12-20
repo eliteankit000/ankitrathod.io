@@ -11,28 +11,30 @@
 <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16x16.png?v=3">
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=3">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
-<link rel="stylesheet" href="/assets/main.css?v=2">
+<link rel="stylesheet" href="/assets/main.css?v=5">
 <script src="/assets/analytics.js" defer></script>
-<script src="/assets/success.js" defer></script>
+<script src="/assets/success.js?v=4" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 <header>
- <div class="wrap bar">
+ <div class="wrap bar legal-bar">
   <a class="logo logo-brand" href="/"><img class="brand-logo" src="/assets/brand-logo.webp?v=3" alt="Ankit Rathod portrait" width="44" height="44"><span class="logo-text">ANKIT RATHOD<small>INDEPENDENT BUSINESS PUBLICATION</small></span></a>
-  <nav id="nav" aria-label="Main"><a href="/">Store</a><a href="/contact">Contact</a><a href="/delivery-policy">Delivery Policy</a></nav>
+  <nav id="nav" class="legal-nav" aria-label="Main"><a href="/">Store</a><a href="/contact">Contact</a><a href="/delivery-policy">Delivery Policy</a></nav>
  </div>
 </header>
 <main id="main" class="wrap page-shell">
  <p class="label">Order Confirmation</p>
- <h1 id="success-title">Your file is ready.</h1>
- <p class="lead" id="success-lead">Thank you for your order. Use the private button below to download your digital playbook.</p>
+ <h1 id="success-title">Payment successful!</h1>
+ <p class="lead" id="success-lead">Thank you for your order. Your digital product is ready below.</p>
  <div class="receipt-box" id="receipt-box">
   <p class="label">Download Access</p>
   <h2 id="receipt-product">Digital Playbook</h2>
   <p class="receipt-meta" id="receipt-meta"></p>
+  <p class="access-meta" id="receipt-expiry" hidden></p>
   <div class="actions" id="receipt-actions">
-   <a class="btn" id="download-link" href="/download">Download now</a>
+   <a class="btn" id="download-link" href="/download">Download Now</a>
+   <a class="btn ghost" id="view-product-link" href="/" hidden>View Product</a>
    <a class="btn ghost" href="/">Back to store</a>
   </div>
  </div>

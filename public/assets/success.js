@@ -1,10 +1,26 @@
-/* Success page runtime — pure textContent, reads sessionStorage receipt or verifies order_id server-side */
+/* Success page runtime — pure textContent, verifies order_id server-side, initiates one-time auto-download */
 (function () {
   const titleEl = document.getElementById("success-title");
   const leadEl = document.getElementById("success-lead");
   const prodEl = document.getElementById("receipt-product");
   const metaEl = document.getElementById("receipt-meta");
+  const expiryEl = document.getElementById("receipt-expiry");
   const dlLink = document.getElementById("download-link");
+  const viewProductLink = document.getElementById("view-product-link");
+  let downloadClickBound = false;
+
+  function formatDateLabel(iso) {
+    if (!iso) return "7 days from purchase";
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return "7 days from purchase";
+    return d.toLocaleString("en-IN", {
+      day: "numeric",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit"
+    });
+  }
 
   function renderDefaultFallback() {
     titleEl.textContent = "Check your email for your download link.";
@@ -12,45 +28,174 @@
       "If you completed payment on Cashfree, your private download link is sent automatically to the email address used at checkout.";
     prodEl.textContent = "Private Delivery";
     metaEl.textContent =
-      "Links remain valid for 7 days (up to 5 downloads). Check your spam or promotions folder if needed.";
+      "Access remains available for 7 days from verified payment. Check your spam or promotions folder if needed.";
+    if (expiryEl) expiryEl.hidden = true;
+    dlLink.hidden = true;
+    if (viewProductLink) viewProductLink.hidden = true;
+  }
+
+  function triggerAutoDownloadOnce(orderId, downloadHref, productSlug) {
+    if (!orderId || !downloadHref) return false;
+    const guardKey = `ar_auto_dl_started_${orderId}`;
+    try {
+      if (sessionStorage.getItem(guardKey) === "1") {
+        return false;
+      }
+      sessionStorage.setItem(guardKey, "1");
+    } catch {
+      return false;
+    }
+
+    setTimeout(() => {
+      try {
+        const temp = document.createElement("a");
+        temp.href = downloadHref;
+        if (productSlug) {
+          temp.setAttribute("download", productSlug);
+        }
+        temp.rel = "noopener";
+        temp.style.display = "none";
+        document.body.appendChild(temp);
+        temp.click();
+        temp.remove();
+      } catch {
+        // Fallback button remains visible if browser blocks programmatic download
+      }
+    }, 150);
+
+    return true;
+  }
+
+  function showExpiredState(productName, expiresAt) {
+    titleEl.textContent = "Download access expired.";
+    leadEl.textContent =
+      "Your 7-day download access has expired. Please contact support if you need assistance.";
+    prodEl.textContent = productName || "Digital Playbook";
+    metaEl.textContent = expiresAt
+      ? `7-day access ended on ${formatDateLabel(expiresAt)}.`
+      : "Your 7-day access window has ended.";
+    if (expiryEl) {
+      expiryEl.textContent = "Access Expired";
+      expiryEl.classList.add("is-expired");
+      expiryEl.hidden = false;
+    }
     dlLink.hidden = true;
   }
 
-  function renderReceipt(receipt) {
+  function resolveDownloadHref(receipt) {
+    if (receipt.download_token) {
+      return `/api/download?token=${encodeURIComponent(receipt.download_token)}`;
+    }
+    if (receipt.download_url) {
+      return receipt.download_url;
+    }
+    if (receipt.product_id && receipt.session_authorized) {
+      return `/api/download?product_id=${encodeURIComponent(receipt.product_id)}`;
+    }
+    return "";
+  }
+
+  function renderReceipt(receipt, { allowAutoDownload = true } = {}) {
     prodEl.textContent = receipt.product_name || "Digital Playbook";
 
-    if (receipt.download_token) {
-      const expiresLabel = receipt.expires_at
-        ? new Date(receipt.expires_at).toLocaleDateString("en-IN", {
-            day: "numeric",
-            month: "short",
-            year: "numeric"
-          })
-        : "7 days";
+    if (viewProductLink && receipt.product_slug) {
+      viewProductLink.href = `/products/${encodeURIComponent(receipt.product_slug)}`;
+      viewProductLink.hidden = false;
+    }
+
+    const status = receipt.entitlement_status || "active";
+    if (status === "expired") {
+      showExpiredState(receipt.product_name, receipt.expires_at);
+      return;
+    }
+    if (status === "revoked") {
+      titleEl.textContent = "Access revoked.";
+      leadEl.textContent = "Download access for this order has been revoked.";
+      metaEl.textContent = "Contact support if you believe this is an error.";
+      dlLink.hidden = true;
+      return;
+    }
+
+    const downloadHref = resolveDownloadHref(receipt);
+
+    if (downloadHref) {
+      const expiresLabel = formatDateLabel(receipt.expires_at);
       const maxDl = receipt.max_downloads || 5;
-      dlLink.href = `/api/download?token=${encodeURIComponent(receipt.download_token)}`;
+      dlLink.href = downloadHref;
+      dlLink.textContent = "Download Now";
       dlLink.hidden = false;
 
-      const emailNote = receipt.email_sent
-        ? `A copy was also emailed to ${receipt.email_masked || "your email"}.`
-        : `Bookmark or download now (${receipt.email_masked || "your order"}).`;
-      metaEl.textContent = `${emailNote} Valid for up to ${maxDl} downloads until ${expiresLabel}.`;
+      titleEl.textContent = "Payment successful!";
+      const autoStarted =
+        allowAutoDownload &&
+        (!receipt.already_processed || receipt.session_authorized) &&
+        triggerAutoDownloadOnce(receipt.order_id, downloadHref, receipt.product_slug);
 
-      dlLink.addEventListener("click", () => {
-        window.StoreAnalytics?.trackDownloadFallback({
-          slug: receipt.product_slug || "",
-          name: receipt.product_name || "Digital Playbook",
-          channel: "success_page"
+      leadEl.textContent = autoStarted
+        ? "Your download should start automatically. If your browser blocks it, click Download Now below."
+        : "Your order is verified and ready. Click Download Now below to download your digital file.";
+
+      const emailNote = receipt.email_sent
+        ? `A purchase confirmation email with your download link was sent to ${receipt.email_masked || "your email"}.`
+        : `Save or download your copy below (${receipt.email_masked || "your order"}).`;
+      metaEl.textContent = `${emailNote} Valid for up to ${maxDl} downloads.`;
+
+      if (expiryEl) {
+        expiryEl.textContent = `Download access expires on ${expiresLabel}.`;
+        expiryEl.classList.remove("is-expired");
+        expiryEl.hidden = false;
+      }
+
+      if (!downloadClickBound) {
+        downloadClickBound = true;
+        dlLink.addEventListener("click", () => {
+          window.StoreAnalytics?.trackDownloadFallback({
+            slug: receipt.product_slug || "",
+            name: receipt.product_name || "Digital Playbook",
+            channel: "success_page"
+          });
         });
-      });
+      }
     } else {
       titleEl.textContent = "Payment confirmed.";
-      leadEl.textContent = "Your order has been verified and confirmed.";
+      leadEl.textContent =
+        "Your order has been verified. Open the download link sent to your email address.";
       metaEl.textContent = `Your download link was sent to ${receipt.email_masked || "your email address"}.`;
+      if (expiryEl) expiryEl.hidden = true;
       dlLink.hidden = true;
     }
 
     window.StoreAnalytics?.handleSuccessReceipt(receipt);
+  }
+
+  async function syncServerEntitlementStatus(receipt) {
+    if (!receipt?.product_id) return;
+    try {
+      const res = await fetch("/api/download?action=status", {
+        credentials: "same-origin",
+        headers: { Accept: "application/json" }
+      });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => ({}));
+      const list = Array.isArray(data.entitlements) ? data.entitlements : [];
+      const match = list.find((e) => e.product_id === receipt.product_id);
+      if (!match) return;
+
+      if (match.entitlement_status === "expired") {
+        showExpiredState(match.product_name || receipt.product_name, match.expires_at);
+      } else if (match.entitlement_status === "revoked") {
+        titleEl.textContent = "Access revoked.";
+        leadEl.textContent = "Download access for this order has been revoked.";
+        dlLink.hidden = true;
+      } else if (match.entitlement_status === "exhausted") {
+        titleEl.textContent = "Download limit reached.";
+        leadEl.textContent =
+          "Maximum download limit reached for this order. Please contact support if you need assistance.";
+        dlLink.hidden = true;
+      }
+    } catch {
+      // Keep existing receipt UI on transient network error
+    }
   }
 
   async function verifyRedirectOrder(orderId) {
@@ -58,26 +203,25 @@
     leadEl.textContent = "Confirming your payment status directly with Cashfree.";
     prodEl.textContent = "Order Verification";
     metaEl.textContent = "Please wait a moment…";
+    if (expiryEl) expiryEl.hidden = true;
     dlLink.hidden = true;
 
     try {
       const res = await fetch("/api/verify-payment", {
         method: "POST",
+        credentials: "same-origin",
         headers: { "Content-Type": "application/json", Accept: "application/json" },
         body: JSON.stringify({ order_id: orderId })
       });
       const data = await res.json().catch(() => ({}));
 
       if (res.ok && data.status === "paid") {
-        titleEl.textContent = "Your file is ready.";
-        leadEl.textContent =
-          "Thank you for your order. Use the private button below to download your digital playbook.";
         try {
           sessionStorage.setItem("ar_order_receipt", JSON.stringify(data));
         } catch {
           // Ignore storage failures in private webviews
         }
-        renderReceipt(data);
+        renderReceipt(data, { allowAutoDownload: true });
         return;
       }
 
@@ -113,7 +257,8 @@
   const queryOrderId = (params.get("order_id") || "").trim();
 
   if (receipt && (!queryOrderId || receipt.order_id === queryOrderId)) {
-    renderReceipt(receipt);
+    renderReceipt(receipt, { allowAutoDownload: true });
+    syncServerEntitlementStatus(receipt);
     return;
   }
 

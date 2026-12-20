@@ -90,6 +90,7 @@ export function getEnv(source = process.env) {
     smtpUser: (source.SMTP_USER || "").trim(),
     smtpPass: (source.SMTP_PASS || "").trim(),
     ipHashSecret: (source.IP_HASH_SECRET || "").trim(),
+    customerAccessSecret: (source.CUSTOMER_ACCESS_SECRET || "").trim(),
     siteUrl,
     allowedOrigins,
     trustCloudflareProxy: String(source.TRUST_CLOUDFLARE_PROXY || "").trim().toLowerCase() === "true",

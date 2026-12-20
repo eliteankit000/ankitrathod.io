@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { createCashfreeOrder, getCashfreeMode } from "./_lib/cashfree.js";
+import { setCheckoutBindingCookie } from "./_lib/customer-access.js";
 import { getEnv, requireEnvValue } from "./_lib/env.js";
 import { insertOrderSafe } from "./_lib/ga4.js";
 import {
@@ -122,6 +123,8 @@ export function createCreateOrderHandler({
       if (insertErr) {
         throw insertErr;
       }
+
+      setCheckoutBindingCookie(res, req, { orderId: internalOrderId, productId: product.id }, env);
 
       sendJson(res, 201, {
         order_id: internalOrderId,

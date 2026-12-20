@@ -1,7 +1,8 @@
 import crypto from "node:crypto";
+import { setCustomerAccessCookie } from "./_lib/customer-access.js";
 import { getEnv } from "./_lib/env.js";
 import { sendDownloadEmail } from "./_lib/email.js";
-import { issueEntitlementIfAbsent } from "./_lib/entitlements.js";
+import { buildCustomerProductAccessUrl, issueEntitlementIfAbsent } from "./_lib/entitlements.js";
 import {
   enforceHttpGuard,
   handleRouteError,
@@ -103,6 +104,8 @@ export function createClaimFreeHandler({
         supabase,
         orderId: internalOrderId,
         productId: product.id,
+        paidAt: nowIso,
+        paymentReference: `free_${internalOrderId}`,
         env
       });
 
@@ -119,11 +122,13 @@ export function createClaimFreeHandler({
       }
 
       const baseUrl = env.siteUrl || `https://${req.headers?.host || "localhost"}`;
-      const downloadUrl = `${baseUrl}/api/download?token=${encodeURIComponent(issued.rawToken)}`;
+      const downloadUrl = buildCustomerProductAccessUrl(baseUrl, product.slug, issued.rawToken);
       const emailOutcome = await deliverEmail(
         {
           to: email,
           productName: product.name,
+          orderReference: `free_${internalOrderId}`,
+          paidAt: nowIso,
           downloadUrl,
           expiresAt: issued.expiresAt,
           maxDownloads: issued.maxDownloads,
@@ -132,18 +137,35 @@ export function createClaimFreeHandler({
         env
       );
 
+      setCustomerAccessCookie(
+        res,
+        req,
+        {
+          entitlementId: issued.entitlementId,
+          productId: product.id,
+          expiresAt: issued.expiresAt
+        },
+        env
+      );
+
       sendJson(res, 201, {
         status: "paid",
         order_id: internalOrderId,
+        product_id: product.id,
         product_name: product.name,
         product_slug: product.slug || "",
         product_category: product.category || "",
         amount_paise: 0,
         is_free: true,
         newsletter_opt_in: Boolean(newsletterOptIn),
+        session_authorized: true,
         download_token: issued.rawToken,
+        download_url: `/api/download?product_id=${encodeURIComponent(product.id)}`,
+        paid_at: nowIso,
         expires_at: issued.expiresAt,
+        entitlement_status: "active",
         max_downloads: issued.maxDownloads,
+        download_count: 0,
         email_sent: emailOutcome.sent,
         email_masked: maskEmail(email)
       });

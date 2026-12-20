@@ -252,46 +252,115 @@ export async function sendEmail(
   }
 }
 
+function formatEmailUtcDate(value) {
+  const d = value ? new Date(value) : new Date();
+  if (Number.isNaN(d.getTime())) return "N/A";
+  return d.toUTCString();
+}
+
 export async function sendDownloadEmail(
-  { to, productName, downloadUrl, expiresAt, maxDownloads, isFree = false },
+  {
+    to,
+    productName,
+    orderReference = "",
+    paidAt = null,
+    downloadUrl,
+    expiresAt,
+    maxDownloads,
+    isFree = false
+  },
   env = getEnv(),
   transportOpts = {}
 ) {
-  const formattedExpiry = new Date(expiresAt).toUTCString();
+  const formattedExpiry = formatEmailUtcDate(expiresAt);
+  const formattedPaidAt = paidAt ? formatEmailUtcDate(paidAt) : "";
   const safeProductTitle = String(productName || "Digital Playbook").replace(/[\r\n\0]+/g, " ").trim();
+  const safeOrderRef = String(orderReference || "").replace(/[\r\n\0]+/g, " ").trim();
   const safeName = escapeHtml(safeProductTitle);
+  const safeRefHtml = escapeHtml(safeOrderRef);
   const safeUrl = escapeHtml(downloadUrl);
   const subject = isFree
     ? `Your free guide: ${safeProductTitle}`
-    : `Your purchase is ready: ${safeProductTitle}`;
+    : "Your Purchase Is Confirmed — Download Your Product";
 
-  const text = [
-    `Thank you for ${isFree ? "claiming" : "purchasing"} ${safeProductTitle} from Ankit Rathod.`,
-    "",
-    "Download your file here:",
-    downloadUrl,
-    "",
-    `This link works for up to ${maxDownloads} downloads and expires on ${formattedExpiry}.`,
-    "Please do not share this link or redistribute the file.",
-    "",
-    "Need help? Reply or message @ankitrathod.io on Instagram."
-  ].join("\n");
+  const text = isFree
+    ? [
+        `Thank you for claiming ${safeProductTitle} from Ankit Rathod.`,
+        "",
+        "Download your file here:",
+        downloadUrl,
+        "",
+        `This link works for up to ${maxDownloads} downloads and expires on ${formattedExpiry}.`,
+        "Please do not share this link or redistribute the file.",
+        "",
+        "Need help? Contact anthoraiofficial@gmail.com or message @ankitrathod.io on Instagram."
+      ].join("\n")
+    : [
+        "Hello,",
+        "",
+        "Thank you for your purchase!",
+        "",
+        "Your payment has been successfully verified.",
+        "",
+        `Product: ${safeProductTitle}`,
+        ...(safeOrderRef ? [`Order Reference: ${safeOrderRef}`] : []),
+        ...(formattedPaidAt ? [`Purchase Date: ${formattedPaidAt}`] : []),
+        `Download Access Expires: ${formattedExpiry}`,
+        "",
+        "Download Your Product:",
+        downloadUrl,
+        "",
+        "Your download access is available for 7 days from your successful payment.",
+        "",
+        "If you experience any difficulty accessing your product, contact our support team at anthoraiofficial@gmail.com.",
+        "",
+        "Thank you for your purchase.",
+        "",
+        "ANKIT RATHOD"
+      ].join("\n");
 
-  const html = `
+  const html = isFree
+    ? `
   <div style="font-family:Georgia,serif;background:#F7F5F0;color:#171717;padding:32px;max-width:560px;margin:0 auto;border:1px solid #E6E1D8;">
     <p style="font-family:sans-serif;font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:#6C6860;margin:0 0 12px;">ANKIT RATHOD</p>
     <h1 style="font-size:26px;font-weight:500;margin:0 0 16px;">${safeName}</h1>
     <p style="font-family:sans-serif;font-size:15px;line-height:1.6;margin:0 0 24px;">
-      Thank you for ${isFree ? "claiming" : "purchasing"} this playbook. Use the button below to download your digital file.
+      Thank you for claiming this guide. Use the button below to access your digital file.
     </p>
     <p style="margin:0 0 24px;">
-      <a href="${safeUrl}" style="display:inline-block;background:#171717;color:#F7F5F0;text-decoration:none;font-family:sans-serif;font-size:12px;font-weight:600;letter-spacing:0.16em;text-transform:uppercase;padding:14px 24px;">Download Now</a>
+      <a href="${safeUrl}" style="display:inline-block;background:#171717;color:#F7F5F0;text-decoration:none;font-family:sans-serif;font-size:12px;font-weight:600;letter-spacing:0.16em;text-transform:uppercase;padding:14px 24px;">Download Your Guide</a>
     </p>
     <p style="font-family:sans-serif;font-size:13px;color:#6C6860;line-height:1.6;margin:0 0 12px;">
       This private link allows up to ${Number(maxDownloads)} downloads and expires on ${escapeHtml(formattedExpiry)}.
     </p>
     <p style="font-family:sans-serif;font-size:12px;color:#6C6860;margin:0;">
-      Files are for personal use only. Do not resell or redistribute.
+      Files are for personal use only. Do not resell or redistribute. Need help? Contact anthoraiofficial@gmail.com.
+    </p>
+  </div>`
+    : `
+  <div style="font-family:Georgia,serif;background:#F7F5F0;color:#171717;padding:32px;max-width:560px;margin:0 auto;border:1px solid #E6E1D8;">
+    <p style="font-family:sans-serif;font-size:11px;letter-spacing:0.18em;text-transform:uppercase;color:#6C6860;margin:0 0 12px;">ANKIT RATHOD</p>
+    <h1 style="font-size:26px;font-weight:500;margin:0 0 16px;">Your Purchase Is Confirmed</h1>
+    <p style="font-family:sans-serif;font-size:15px;line-height:1.6;margin:0 0 16px;">
+      Hello,<br><br>Thank you for your purchase! Your payment has been successfully verified.
+    </p>
+    <div style="font-family:sans-serif;font-size:14px;line-height:1.7;background:#FBFAF6;border:1px solid #E6E1D8;padding:16px 20px;margin:0 0 24px;">
+      <div><strong>Product:</strong> ${safeName}</div>
+      ${safeOrderRef ? `<div><strong>Order Reference:</strong> ${safeRefHtml}</div>` : ""}
+      ${formattedPaidAt ? `<div><strong>Purchase Date:</strong> ${escapeHtml(formattedPaidAt)}</div>` : ""}
+      <div><strong>Download Access Expires:</strong> ${escapeHtml(formattedExpiry)}</div>
+    </div>
+    <p style="margin:0 0 24px;">
+      <a href="${safeUrl}" style="display:inline-block;background:#171717;color:#F7F5F0;text-decoration:none;font-family:sans-serif;font-size:12px;font-weight:600;letter-spacing:0.16em;text-transform:uppercase;padding:14px 24px;">Download Your Product</a>
+    </p>
+    <p style="font-family:sans-serif;font-size:13px;color:#6C6860;line-height:1.6;margin:0 0 12px;">
+      Your download access is available for 7 days from your successful payment (up to ${Number(maxDownloads)} downloads).
+    </p>
+    <p style="font-family:sans-serif;font-size:12px;color:#6C6860;line-height:1.6;margin:0 0 12px;">
+      If you experience any difficulty accessing your product, contact our support team at <a href="mailto:anthoraiofficial@gmail.com" style="color:#171717;">anthoraiofficial@gmail.com</a>.
+    </p>
+    <p style="font-family:sans-serif;font-size:12px;color:#171717;font-weight:600;letter-spacing:0.12em;text-transform:uppercase;margin:0;">
+      Thank you for your purchase.<br>ANKIT RATHOD
     </p>
   </div>`;
 

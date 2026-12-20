@@ -3,7 +3,12 @@ import { z } from "zod";
 import { requireAdminGate } from "./_lib/admin-gate.js";
 import { getEnv } from "./_lib/env.js";
 import { sendDownloadEmail } from "./_lib/email.js";
-import { rotateEntitlementToken } from "./_lib/entitlements.js";
+import {
+  buildCustomerProductAccessUrl,
+  deriveEntitlementStatus,
+  isMissingEntitlementColumnError,
+  rotateEntitlementToken
+} from "./_lib/entitlements.js";
 import {
   enforceHttpGuard,
   handleRouteError,
@@ -446,7 +451,7 @@ export function createAdminHandler({
 
         const { data: order, error: ordErr } = await supabase
           .from("orders")
-          .select("id, email, status, amount_paise, products(name)")
+          .select("id, product_id, email, status, paid_at, created_at, cashfree_order_id, amount_paise, products(name, slug)")
           .eq("id", parsed.data.order_id)
           .maybeSingle();
         if (ordErr) throw ordErr;
@@ -456,7 +461,7 @@ export function createAdminHandler({
 
         const { data: existingEnt, error: entCheckErr } = await supabase
           .from("entitlements")
-          .select("id")
+          .select("id, expires_at, revoked")
           .eq("order_id", order.id)
           .maybeSingle();
         if (entCheckErr) throw entCheckErr;
@@ -464,19 +469,34 @@ export function createAdminHandler({
           throw new HttpError(404, "Entitlement not found for order.");
         }
 
+        const currentStatus = deriveEntitlementStatus({
+          ...existingEnt,
+          orders: { status: order.status }
+        });
+        if (currentStatus === "revoked") {
+          throw new HttpError(409, "Access for this order is revoked. Use Extend to restore access first.");
+        }
+        if (currentStatus === "expired") {
+          throw new HttpError(409, "7-day access window has expired. Use Extend to grant additional access.");
+        }
+
+        // Preserve original paid_at-based expires_at on resend (never reset 7-day window).
         const rotated = await rotateEntitlementToken({
           supabase,
           orderId: order.id,
-          extendDays: env.downloadExpiryDays,
+          extendDays: null,
           env
         });
 
+        const prod = Array.isArray(order.products) ? order.products[0] : order.products;
         const baseUrl = env.siteUrl || `https://${req.headers?.host || "localhost"}`;
-        const downloadUrl = `${baseUrl}/api/download?token=${encodeURIComponent(rotated.rawToken)}`;
+        const downloadUrl = buildCustomerProductAccessUrl(baseUrl, prod?.slug, rotated.rawToken);
         const emailOutcome = await deliverEmail(
           {
             to: order.email,
-            productName: order.products?.name || "Digital Playbook",
+            productName: prod?.name || "Digital Playbook",
+            orderReference: order.cashfree_order_id || order.id,
+            paidAt: order.paid_at || order.created_at,
             downloadUrl,
             expiresAt: rotated.expiresAt,
             maxDownloads: rotated.maxDownloads,
@@ -501,12 +521,20 @@ export function createAdminHandler({
         const parsed = orderActionSchema.safeParse(body);
         if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
 
-        const { data, error } = await supabase
+        let { data, error } = await supabase
           .from("entitlements")
-          .update({ revoked: true })
+          .update({ revoked: true, entitlement_status: "revoked" })
           .eq("order_id", parsed.data.order_id)
           .select("id")
           .maybeSingle();
+        if (error && isMissingEntitlementColumnError(error)) {
+          ({ data, error } = await supabase
+            .from("entitlements")
+            .update({ revoked: true })
+            .eq("order_id", parsed.data.order_id)
+            .select("id")
+            .maybeSingle());
+        }
         if (error) throw error;
         if (!data) throw new HttpError(404, "Entitlement not found for order.");
 
@@ -539,10 +567,16 @@ export function createAdminHandler({
         };
         if (unrevoke) updates.revoked = false;
 
-        const { error: updErr } = await supabase
+        let { error: updErr } = await supabase
           .from("entitlements")
-          .update(updates)
+          .update({ ...updates, entitlement_status: "active" })
           .eq("id", ent.id);
+        if (updErr && isMissingEntitlementColumnError(updErr)) {
+          ({ error: updErr } = await supabase
+            .from("entitlements")
+            .update(updates)
+            .eq("id", ent.id));
+        }
         if (updErr) throw updErr;
 
         await writeAuditLog(supabase, user.id, "extend_entitlement", "order", orderId, {
@@ -567,10 +601,16 @@ export function createAdminHandler({
           throw new HttpError(404, "Order not found.");
         }
 
-        const { error: revokeErr } = await supabase
+        let { error: revokeErr } = await supabase
           .from("entitlements")
-          .update({ revoked: true })
+          .update({ revoked: true, entitlement_status: "revoked" })
           .eq("order_id", parsed.data.order_id);
+        if (revokeErr && isMissingEntitlementColumnError(revokeErr)) {
+          ({ error: revokeErr } = await supabase
+            .from("entitlements")
+            .update({ revoked: true })
+            .eq("order_id", parsed.data.order_id));
+        }
         if (revokeErr) throw revokeErr;
 
         await writeAuditLog(supabase, user.id, "mark_refund", "order", parsed.data.order_id);

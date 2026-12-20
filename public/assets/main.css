@@ -143,6 +143,14 @@ dialog h2{font-size:32px;margin-bottom:20px}dialog p{margin-bottom:16px;font-siz
 .consent-note a{text-decoration:underline}
 .turnstile-slot{margin-top:12px;min-height:0;max-width:100%;overflow-x:auto}
 .catalog-state{grid-column:1 / -1;border:1px solid var(--line);background:#FBFAF6;padding:36px;display:grid;gap:14px;justify-items:start}
+.access-notice{margin-top:24px;border:1px solid var(--line);border-left:3px solid var(--gold);background:#FBFAF6;padding:16px 20px;font-size:14.5px;color:var(--ink);display:grid;gap:6px}
+.access-notice.err{border-left-color:#9B2C1F}
+.access-notice a{color:var(--ink);text-decoration:underline;text-underline-offset:3px}
+.access-restore-note{margin-top:20px;color:var(--mute)}
+.link-btn{background:none;border:0;padding:0;font:inherit;color:var(--ink);text-decoration:underline;text-underline-offset:3px;cursor:pointer}
+.link-btn:hover{color:var(--gold)}
+.access-meta{font-size:13px;color:var(--mute)}
+.access-meta.is-expired{color:#8A2418;font-weight:500}
 .page-shell{padding:88px 0 112px;display:grid;gap:22px;max-width:780px}
 .page-shell h2{font-size:26px;margin-top:20px}
 .page-shell h3{font-size:20px;margin-top:6px;color:var(--ink)}

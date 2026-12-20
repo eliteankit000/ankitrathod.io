@@ -17,9 +17,9 @@
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=3">
 <link rel="canonical" href="/">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
-<link rel="stylesheet" href="/assets/main.css?v=3">
+<link rel="stylesheet" href="/assets/main.css?v=5">
 <script src="/assets/analytics.js" defer></script>
-<script src="/assets/store.js?v=3" defer></script>
+<script src="/assets/store.js?v=4" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
@@ -67,6 +67,8 @@
  <div class="wrap">
   <div class="head reveal"><p class="label">Idea packs</p><h2>Explore the business library.</h2><p class="lead">Choose a business model that matches your skills, available capital, and time.</p></div>
   <div class="grid" id="products"></div>
+  <div id="access-notice" class="access-notice" role="status" hidden></div>
+  <p class="sm-note access-restore-note">Already purchased a playbook in another browser? <button type="button" class="link-btn" id="open-restore-btn">Restore download access</button>.</p>
  </div>
 </section>
 <section class="pt-0">
@@ -223,13 +225,38 @@
   <div class="product-detail-info">
    <p id="product-modal-desc" class="lead"></p>
    <p id="product-modal-price" class="price"></p>
+   <p id="product-modal-access" class="access-meta" hidden></p>
    <div class="modal-actions">
     <button id="product-modal-cta" class="btn" type="button">Buy now</button>
+    <a id="product-modal-download" class="btn" href="/download" hidden>Download</a>
     <a id="product-modal-notify" class="btn" href="#newsletter" hidden>Notify me</a>
     <button id="product-modal-browse" class="btn ghost" type="button">Browse all playbooks</button>
    </div>
   </div>
  </div>
+</dialog>
+
+<dialog id="restore-modal" aria-labelledby="restore-modal-heading">
+ <div class="modal-header">
+  <div>
+   <p class="label">Order Access</p>
+   <h2 id="restore-modal-heading">Restore download access</h2>
+  </div>
+  <button class="modal-close" type="button" data-close-dialog aria-label="Close restore access dialog">&times;</button>
+ </div>
+ <form id="restore-form" class="modal-form" novalidate>
+  <p class="sm-note">Enter your purchase email and order reference to receive an active access link by email (within the original 7-day purchase window).</p>
+  <label class="label" for="restore-email">Email used at checkout</label>
+  <input id="restore-email" type="email" name="email" autocomplete="email" placeholder="you@example.com" required>
+  <label class="label" for="restore-order-ref">Order or payment reference</label>
+  <input id="restore-order-ref" type="text" name="order_reference" autocomplete="off" placeholder="Order ID from your receipt" required>
+  <div id="restore-turnstile" class="turnstile-slot"></div>
+  <div class="modal-actions">
+   <button class="btn" type="submit">Email access link</button>
+   <button class="btn ghost" type="button" data-close-dialog>Cancel</button>
+  </div>
+ </form>
+ <p class="status" id="restore-status" role="status"></p>
 </dialog>
 </body>
 </html>
