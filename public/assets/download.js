@@ -24,11 +24,20 @@
     // Ignore history errors
   }
 
+  function setTextWithSupportEmail(targetEl, prefix, suffix) {
+    if (!targetEl) return;
+    targetEl.textContent = "";
+    const mail = document.createElement("a");
+    mail.href = "mailto:anthoraiofficial@gmail.com";
+    mail.textContent = "anthoraiofficial@gmail.com";
+    targetEl.append(document.createTextNode(prefix), mail, document.createTextNode(suffix));
+  }
+
   if (!token || !/^[A-Za-z0-9_-]{32,128}$/.test(token)) {
     heading.textContent = "Download link required.";
     desc.textContent = "Open the private download link from your purchase confirmation email or order confirmation page.";
     btn.hidden = true;
-    note.textContent = "If your link has expired or you lost access, contact support with your order reference.";
+    setTextWithSupportEmail(note, "If your link has expired or you lost access, email ", " with your order reference.");
     return;
   }
 
@@ -78,7 +87,7 @@
         heading.textContent = "Download access expired.";
         desc.textContent = "Your 7-day download access has expired. Please contact support if you need assistance.";
         btn.hidden = true;
-        note.textContent = "Visit our Contact page with your checkout email and order reference for help.";
+        setTextWithSupportEmail(note, "Email ", " or visit our Contact page with your checkout email and order reference for help.");
         return;
       }
 

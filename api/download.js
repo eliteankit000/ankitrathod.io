@@ -62,7 +62,7 @@ function sendHtmlNotice(res, statusCode, label, title, message) {
   <p class="label">${label}</p>
   <h1>${title}</h1>
   <p class="lead">${message}</p>
-  <p>Need assistance? <a href="/contact">Contact support</a> with your order reference.</p>
+  <p>Need assistance? Email <a href="mailto:anthoraiofficial@gmail.com">anthoraiofficial@gmail.com</a> or visit <a href="/contact">Contact support</a> with your order reference.</p>
   <div class="actions"><a class="btn" href="/">Back to store</a></div>
 </main>
 </body>

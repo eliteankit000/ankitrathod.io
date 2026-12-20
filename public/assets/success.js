@@ -9,6 +9,15 @@
   const viewProductLink = document.getElementById("view-product-link");
   let downloadClickBound = false;
 
+  function setTextWithSupportEmail(targetEl, prefix, suffix) {
+    if (!targetEl) return;
+    targetEl.textContent = "";
+    const mail = document.createElement("a");
+    mail.href = "mailto:anthoraiofficial@gmail.com";
+    mail.textContent = "anthoraiofficial@gmail.com";
+    targetEl.append(document.createTextNode(prefix), mail, document.createTextNode(suffix));
+  }
+
   function formatDateLabel(iso) {
     if (!iso) return "7 days from purchase";
     const d = new Date(iso);
@@ -111,7 +120,7 @@
     if (status === "revoked") {
       titleEl.textContent = "Access revoked.";
       leadEl.textContent = "Download access for this order has been revoked.";
-      metaEl.textContent = "Contact support if you believe this is an error.";
+      setTextWithSupportEmail(metaEl, "Email ", " if you believe this is an error.");
       dlLink.hidden = true;
       return;
     }
@@ -238,7 +247,7 @@
       titleEl.textContent = "Payment not completed.";
       leadEl.textContent = data.error || "This payment was not confirmed. You were not charged.";
       prodEl.textContent = "No Charge Recorded";
-      metaEl.textContent = "Return to the store to try checkout again, or contact support if you need help.";
+      setTextWithSupportEmail(metaEl, "Return to the store to try checkout again, or email ", " if you need help.");
       dlLink.hidden = true;
     } catch {
       renderDefaultFallback();
