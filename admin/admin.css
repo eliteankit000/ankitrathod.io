@@ -1,6 +1,8 @@
 [hidden]{display:none!important}
 .admin-main{padding:48px 0 96px;display:grid;gap:24px}
-.admin-head-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.admin-head-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap;justify-content:flex-end}
+.admin-auth-brand{display:inline-flex;align-items:center;gap:12px;padding-bottom:14px;border-bottom:1px solid var(--line);font:600 18px/1.2 var(--serif);letter-spacing:.08em;color:var(--ink)}
+.admin-auth-brand small{display:block;font:500 9px/1.8 var(--sans);letter-spacing:.24em;color:var(--mute)}
 .btn-sm{min-height:38px;padding:0 14px;font-size:11px;letter-spacing:.12em}
 .admin-card{border:1px solid var(--line);background:#FBFAF6;padding:28px;display:grid;gap:18px}
 .admin-auth-box{width:min(520px,100%);margin:32px auto}
@@ -44,6 +46,10 @@ th{font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;
  .preview-pane{position:static}
 }
 @media(max-width:700px){
+ .bar{flex-wrap:wrap;padding:10px 0;gap:10px 16px}
+ .admin-head-actions{width:100%;justify-content:flex-start}
+ .admin-auth-brand{font-size:16px;gap:10px}
+ .admin-auth-brand small{font-size:8.5px;letter-spacing:.14em}
  .field-grid{grid-template-columns:1fr}
  .stat-grid{grid-template-columns:1fr}
 }

@@ -6,9 +6,12 @@
 <meta name="robots" content="noindex, nofollow, noarchive">
 <title>Store Admin — Ankit Rathod</title>
 <meta name="theme-color" content="#F7F5F0">
-<link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">
+<link rel="icon" type="image/x-icon" href="/assets/favicon.ico?v=3">
+<link rel="icon" type="image/png" sizes="32x32" href="/assets/favicon-32x32.png?v=3">
+<link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16x16.png?v=3">
+<link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=3">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
-<link rel="stylesheet" href="/assets/main.css">
+<link rel="stylesheet" href="/assets/main.css?v=6">
 <link rel="stylesheet" href="/admin/admin.css">
 <script src="/vendor/supabase.js" defer></script>
 <script src="/admin/admin-helpers.js" defer></script>
@@ -18,7 +21,7 @@
 <a class="skip" href="#main">Skip to content</a>
 <header>
  <div class="wrap bar">
-  <a class="logo" href="/admin">ANKIT RATHOD<small>STORE ADMINISTRATION</small></a>
+  <a class="logo logo-brand" href="/admin"><img class="brand-logo" src="/assets/brand-logo.webp?v=3" alt="Ankit Rathod portrait" width="44" height="44"><span class="logo-text">ANKIT RATHOD<small>STORE ADMINISTRATION</small></span></a>
   <div class="admin-head-actions">
    <span id="admin-user-badge" class="sm-note"></span>
    <a class="btn ghost btn-sm" href="/" target="_blank" rel="noopener">View Store</a>
@@ -32,6 +35,10 @@
 
  <!-- View 1: Login -->
  <section id="view-login" class="admin-card admin-auth-box" aria-labelledby="login-heading">
+  <div class="admin-auth-brand">
+   <img class="brand-logo" src="/assets/brand-logo.webp?v=3" alt="Ankit Rathod portrait" width="44" height="44">
+   <span class="logo-text">ANKIT RATHOD<small>STORE ADMINISTRATION</small></span>
+  </div>
   <p class="label">Restricted Access</p>
   <h1 id="login-heading">Admin Sign In</h1>
   <p class="lead">Sign in with your administrator email, password, and TOTP authenticator app.</p>
@@ -51,6 +58,10 @@
 
  <!-- View 2: MFA Challenge / First-Time Enrollment -->
  <section id="view-mfa" class="admin-card admin-auth-box" hidden aria-labelledby="mfa-heading">
+  <div class="admin-auth-brand">
+   <img class="brand-logo" src="/assets/brand-logo.webp?v=3" alt="Ankit Rathod portrait" width="44" height="44">
+   <span class="logo-text">ANKIT RATHOD<small>STORE ADMINISTRATION</small></span>
+  </div>
   <p class="label">Two-Factor Verification</p>
   <h1 id="mfa-heading">Verify Authenticator Code</h1>
   <div id="mfa-enroll-box" hidden class="mfa-enroll-box">

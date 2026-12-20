@@ -3920,3 +3920,37 @@ test("Webhook-first race with bound checkout cookie, email failure resilience, m
   assert.match(downloadJs, /\/api\/download\?action=redeem/);
   assert.match(downloadJs, /Your 7-day download access has expired/);
 });
+
+test("Admin panel and access gate synchronize official brand logo, favicons, and editorial typography without weakening security", async () => {
+  resetTestEnv();
+  const root = process.cwd();
+  const adminHtml = fs.readFileSync(path.join(root, "admin/index.html"), "utf8");
+  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
+
+  // Official favicon suite must match public website and omit outdated favicon.svg
+  for (const href of [
+    "/assets/favicon.ico?v=3",
+    "/assets/favicon-32x32.png?v=3",
+    "/assets/favicon-16x16.png?v=3",
+    "/assets/apple-touch-icon.png?v=3"
+  ]) {
+    assert.ok(indexHtml.includes(href), `index.html missing ${href}`);
+    assert.ok(adminHtml.includes(href), `admin/index.html missing ${href}`);
+  }
+  assert.equal(adminHtml.includes("/assets/favicon.svg"), false, "Outdated SVG favicon must be removed from admin");
+
+  // Official logo asset appears in admin header, login view, and MFA view
+  const logoMatches = adminHtml.match(/\/assets\/brand-logo\.webp\?v=3/g) || [];
+  assert.ok(logoMatches.length >= 3, "Expected official brand logo in admin header, login card, and MFA card");
+
+  // Pre-login owner access gate page also carries official favicons, logo, and CSP img-src 'self'
+  const portal = createAdminPortalHandler();
+  const gateRes = makeRes();
+  await portal(makeReq({ method: "GET", url: "/api/admin-portal?asset=index.html" }), gateRes);
+  assert.equal(gateRes.statusCode, 401);
+  assert.ok(gateRes.bodyText.includes("/assets/favicon.ico?v=3"));
+  assert.ok(gateRes.bodyText.includes("/assets/favicon-32x32.png?v=3"));
+  assert.ok(gateRes.bodyText.includes("/assets/brand-logo.webp?v=3"));
+  assert.ok(String(gateRes.getHeader("content-security-policy")).includes("img-src 'self'"));
+  assert.equal(gateRes.bodyText.includes("Admin Sign In"), false);
+});
