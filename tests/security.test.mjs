@@ -4329,9 +4329,15 @@ test("Admin custom thumbnail upload validates image magic bytes, updates product
   assert.match(mainCss, /\.plinth\.card-thumb\{[^}]*aspect-ratio:1\/1;overflow:hidden/);
   assert.match(mainCss, /\.plinth\.card-thumb\.has-image\{background:transparent;display:block\}/);
   assert.match(mainCss, /\.card-thumb-img\{display:block;width:100%;height:100%;object-fit:cover;object-position:center\}/);
+  assert.match(mainCss, /\.product-detail-cover\.has-image\{background:transparent;padding:0;aspect-ratio:1\/1;overflow:hidden\}/);
+
+  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  assert.match(indexHtml, /id="product-modal-thumb-img"/);
 
   const storeJs = fs.readFileSync(path.join(root, "public/assets/store.js"), "utf8");
   assert.match(storeJs, /PRODUCT_THUMBNAIL_IMAGES/);
+  assert.match(storeJs, /resolveProductThumbnailUrl/);
+  assert.match(storeJs, /product-modal-thumb-img/);
   assert.match(storeJs, /appendFallbackBookCover/);
   assert.match(storeJs, /img\.loading\s*=/);
 

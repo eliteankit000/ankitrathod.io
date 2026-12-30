@@ -453,12 +453,16 @@
     container.append(book);
   }
 
+  function resolveProductThumbnailUrl(product) {
+    return String(
+      product?.thumbnail_url || PRODUCT_THUMBNAIL_IMAGES[product?.slug] || ""
+    ).trim();
+  }
+
   function buildProductCard(product, index = 0) {
     const card = el("article", "card reveal");
     const plinth = el("div", "plinth card-thumb");
-    const thumbUrl = String(
-      product.thumbnail_url || PRODUCT_THUMBNAIL_IMAGES[product.slug] || ""
-    ).trim();
+    const thumbUrl = resolveProductThumbnailUrl(product);
 
     if (thumbUrl) {
       plinth.classList.add("has-image");
@@ -779,6 +783,7 @@
     const dialog = $("#product-modal");
     const body = $("#product-modal-body");
     const coverWrap = $("#product-modal-cover-wrap");
+    const thumbImg = $("#product-modal-thumb-img");
     const book = $("#product-modal-book");
     const coverLabel = $("#product-modal-cover-label");
     const coverTitle = $("#product-modal-cover-title");
@@ -807,6 +812,30 @@
     }
     if (coverTitle) {
       coverTitle.textContent = String(product.name || "").replace(/ Pack$/, "");
+    }
+
+    const thumbUrl = resolveProductThumbnailUrl(product);
+    if (thumbUrl && thumbImg && coverWrap) {
+      thumbImg.onerror = null;
+      coverWrap.classList.add("has-image");
+      if (book) book.hidden = true;
+      thumbImg.alt = product.name || "Digital playbook";
+      thumbImg.onerror = () => {
+        coverWrap.classList.remove("has-image");
+        thumbImg.removeAttribute("src");
+        thumbImg.hidden = true;
+        if (book) book.hidden = false;
+      };
+      thumbImg.src = thumbUrl;
+      thumbImg.hidden = false;
+    } else {
+      if (coverWrap) coverWrap.classList.remove("has-image");
+      if (thumbImg) {
+        thumbImg.onerror = null;
+        thumbImg.removeAttribute("src");
+        thumbImg.hidden = true;
+      }
+      if (book) book.hidden = false;
     }
     if (desc) desc.textContent = product.description || "";
 
