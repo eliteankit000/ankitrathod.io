@@ -4659,24 +4659,28 @@ test("Configurable per-product buy button labels: shared config, server validati
   assert.match(mainCss, /\.btn\{[^}]*max-width:100%[^}]*overflow-wrap:anywhere/);
 });
 
-test("Dark RGB hero redesign: exact copy order, single H1, smooth #packs link, pure-CSS timings, and reduced-motion safety", () => {
+test("Editorial dark hero refinement: 2-span headline, 8px scale, muted dot action, 48px button, 10s accent gradient, and reduced motion", () => {
   const root = process.cwd();
   const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
   const mainCss = fs.readFileSync(path.join(root, "public/assets/main.css"), "utf8");
 
-  // Exactly one H1 with the required headline
+  // Exactly one H1 with both required spans intact
   const h1Matches = indexHtml.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/g) || [];
   assert.equal(h1Matches.length, 1);
-  assert.match(h1Matches[0], />Kab Tak Sirf Doosron Ke Business Dekhte Rahoge\?</);
+  assert.match(
+    h1Matches[0],
+    /<span class="hero-title-base">Kab Tak Sirf Doosron Ke<\/span> <span class="hero-title-accent">Business Dekhte Rahoge\?<\/span>/
+  );
 
   // Exact hero strings appear in exact order inside #top and before .strip
   const requiredInOrder = [
-    "Kab Tak Sirf Doosron Ke Business Dekhte Rahoge?",
+    "Kab Tak Sirf Doosron Ke",
+    "Business Dekhte Rahoge?",
     "Ab Apna Business Shuru Karne Ki Baari Hai.",
     "Sapna aapka hai. Practical idea, market ki samajh aur execution ki direction yahan milegi.",
-    '<span class="hero-step hero-step-1">Idea Chuno.</span> <span class="hero-step hero-step-2">Business Samjho.</span> <span class="hero-step hero-step-3">Kaam Shuru Karo.</span>',
+    '<span class="hero-action-item">Idea Chuno.</span> <span class="hero-action-item">Business Samjho.</span> <span class="hero-action-item">Kaam Shuru Karo.</span>',
     'href="#packs">Business Ideas Dekho →</a>',
-    "Practical Business Ideas + Step-by-Step Execution Plan PDFs"
+    '<p class="hero-caption">Practical Business Ideas + Step-by-Step Execution Plan PDFs</p>'
   ];
   let cursor = indexHtml.indexOf('<section class="hero-showcase" id="top"');
   assert.ok(cursor > 0);
@@ -4698,13 +4702,18 @@ test("Dark RGB hero redesign: exact copy order, single H1, smooth #packs link, p
   assert.match(indexHtml, /<section id="packs">/);
   assert.match(indexHtml, /id="products"/);
 
-  // CSS rules: smooth scroll, 7s RGB cycle, <= 1.5s stagger, dark button fill + moving border, reduced-motion static overrides
+  // CSS rules: 880px container with 20px padding, clamp(2rem,4.5vw,3.5rem), 1.15 line-height,
+  // 2-line block only on >= 768px, 10s Line-2 gradient, <= 1s fade, 48px off-white CTA, reduced motion
+  assert.match(mainCss, /\.hero-inner\{width:min\(880px,100%\);margin:0 auto;padding:0 20px;/);
+  assert.match(mainCss, /\.hero-title\{[^}]*font-size:clamp\(2rem,4\.5vw,3\.5rem\);line-height:1\.15/);
+  assert.match(mainCss, /\.hero-title-accent\{[^}]*padding-bottom:\.16em/);
+  assert.match(mainCss, /\.hero-support\{[^}]*max-width:560px;font:400 16px/);
+  assert.match(mainCss, /\.hero-cta\{[^}]*height:48px;min-height:48px[^}]*background:#F7F5F0;color:#171717/);
+  assert.match(mainCss, /\.hero-enter\{animation:heroFadeUp \.55s cubic-bezier\(\.22,1,\.36,1\) backwards\}/);
+  assert.match(mainCss, /\.hero-title-accent\{animation:heroRgbFlow 10s linear infinite\}/);
   assert.match(mainCss, /scroll-behavior:\s*smooth/);
-  assert.match(mainCss, /\.hero-title\{[^}]*7s linear infinite/);
-  assert.match(mainCss, /\.hero-cta\{[^}]*heroBorderFlow 7s linear infinite/);
-  assert.match(mainCss, /heroStepPink \.34s ease-out 1\.06s backwards/);
   assert.match(
     mainCss,
-    /@media\(prefers-reduced-motion:reduce\)\{[^\r\n]*\.hero-enter,\.hero-title,\.hero-step,\.hero-cta\{animation:none!important\}/
+    /@media\(prefers-reduced-motion:reduce\)\{[^\r\n]*\.hero-enter,\.hero-title-accent\{animation:none!important\}/
   );
 });
