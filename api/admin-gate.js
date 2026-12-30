@@ -12,7 +12,7 @@ import {
   verifyOtpSubmission,
   verifyRecoverySubmission
 } from "./_lib/admin-gate.js";
-import { sendAdminGateOtpEmail } from "./_lib/email.js";
+import { sendAdminGateOtpEmail, validateGmailSmtpConfig } from "./_lib/email.js";
 import { getEnv } from "./_lib/env.js";
 import {
   applySecurityHeaders,
@@ -35,8 +35,8 @@ const requestOtpSchema = z.object({
 const verifyOtpSchema = z.object({
   code: z
     .string()
-    .trim()
-    .regex(/^[0-9]{6}$/, "Enter the 6-digit verification code.")
+    .transform((v) => v.replace(/\s+/g, ""))
+    .refine((v) => /^[0-9]{6}$/.test(v), "Enter the 6-digit verification code.")
     .optional(),
   email: emailSchema.optional(),
   recovery_key: z.string().trim().min(16).max(256).optional()
@@ -64,6 +64,9 @@ const GATE_CLIENT_JS = `(function () {
         setStatus("Enter a valid email address.", true);
         emailInput.focus();
         return;
+      }
+      if (recoveryForm && recoveryForm.elements.email && !recoveryForm.elements.email.value.trim()) {
+        recoveryForm.elements.email.value = email;
       }
       btn.disabled = true;
       setStatus("Sending verification code…", false);
@@ -99,7 +102,7 @@ const GATE_CLIENT_JS = `(function () {
       e.preventDefault();
       var codeInput = verifyForm.elements.code;
       var btn = verifyForm.querySelector("button[type=submit]");
-      var code = codeInput.value.trim();
+      var code = codeInput.value.replace(/\\s+/g, "");
       if (!/^[0-9]{6}$/.test(code)) {
         setStatus("Enter the 6-digit verification code.", true);
         codeInput.focus();
@@ -242,6 +245,17 @@ export function createAdminGateHandler({
           throw new HttpError(400, formatZodError(parsed.error));
         }
 
+        if (sendOtpEmail === sendAdminGateOtpEmail) {
+          const smtpCheck = validateGmailSmtpConfig(env);
+          if (!smtpCheck.ok) {
+            logSecurityEvent("admin_gate_smtp_unconfigured", { provider: smtpCheck.provider });
+            throw new HttpError(
+              503,
+              "Email delivery is not configured on the server. Use the Emergency Recovery Key below or configure Gmail SMTP."
+            );
+          }
+        }
+
         const submittedEmail = parsed.data.email;
         if (isAllowedOwnerEmail(submittedEmail, env)) {
           const challenge = createOtpChallenge({ email: submittedEmail, env });
@@ -259,6 +273,10 @@ export function createAdminGateHandler({
             logSecurityEvent("admin_gate_otp_delivery_failed", {
               emailMasked: maskEmail(submittedEmail)
             });
+            throw new HttpError(
+              502,
+              "Unable to send verification code email. Check Gmail SMTP settings or use the Emergency Recovery Key below."
+            );
           }
         } else {
           logSecurityEvent("admin_gate_unrecognized_email", {
@@ -299,7 +317,13 @@ export function createAdminGateHandler({
           const otpCheck = verifyOtpSubmission({ req, submittedCode: parsed.data.code, env });
           if (!otpCheck.ok) {
             logSecurityEvent("admin_gate_otp_failed", { reason: otpCheck.reason });
-            throw new HttpError(401, "Invalid or expired verification code.");
+            const otpErrMsg =
+              otpCheck.reason === "challenge_missing"
+                ? "Verification session missing or expired. Request a new code in this browser or use the Emergency Recovery Key."
+                : otpCheck.reason === "challenge_expired"
+                ? "Verification code has expired. Request a new code."
+                : "Invalid or expired verification code.";
+            throw new HttpError(401, otpErrMsg);
           }
           const unused = await consumeNonce({ nonce: otpCheck.nonce, env, getSupabase });
           if (!unused) {

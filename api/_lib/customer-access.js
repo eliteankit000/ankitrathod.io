@@ -55,6 +55,19 @@ function verifyToken(rawToken, key) {
 
 export function isSecureCookieRequest(req, env = getEnv()) {
   const proto = String(req.headers?.["x-forwarded-proto"] || "").toLowerCase();
+  const host = String(req.headers?.host || "").trim().toLowerCase();
+  const isLocalHttp =
+    (host === "localhost" ||
+      host.startsWith("localhost:") ||
+      host === "127.0.0.1" ||
+      host.startsWith("127.0.0.1:") ||
+      host === "[::1]" ||
+      host.startsWith("[::1]:")) &&
+    proto !== "https" &&
+    !req.socket?.encrypted;
+  if (isLocalHttp) {
+    return false;
+  }
   return env.siteUrl.startsWith("https://") || proto === "https" || env.nodeEnv === "production";
 }
 

@@ -27,6 +27,11 @@ import {
 import { __resetMemoryRateLimitForTests } from "../api/_lib/ratelimit.js";
 import {
   __clearCloudflareJwksCacheForTests,
+  createOtpChallenge,
+  getGateCookieNames,
+  isAllowedOwnerEmail,
+  isSecureCookieRequest,
+  serializeGateCookie,
   verifyAdminGateRequest
 } from "../api/_lib/admin-gate.js";
 import { getClientIp } from "../api/_lib/http.js";
@@ -3953,4 +3958,129 @@ test("Admin panel and access gate synchronize official brand logo, favicons, and
   assert.ok(gateRes.bodyText.includes("/assets/brand-logo.webp?v=3"));
   assert.ok(String(gateRes.getHeader("content-security-policy")).includes("img-src 'self'"));
   assert.equal(gateRes.bodyText.includes("Admin Sign In"), false);
+});
+
+test("Admin gate handles quoted/display-name owner emails, Google App Password spaces, localhost HTTP cookies, whitespace-padded OTP, and clear SMTP failure diagnostics", async () => {
+  resetTestEnv();
+  __resetMemoryRateLimitForTests();
+
+  // 1. Owner email normalization accepts quotes, angle brackets, semicolons, and newlines
+  const parsedEnv = getEnv({
+    ...process.env,
+    ADMIN_OWNER_EMAIL: ' "Ankit Rathod <Owner.One@Gmail.com>"; owner.two@gmail.com\n\'third@example.com\' '
+  });
+  assert.deepEqual(parsedEnv.adminOwnerEmails, [
+    "owner.one@gmail.com",
+    "owner.two@gmail.com",
+    "third@example.com"
+  ]);
+  assert.equal(isAllowedOwnerEmail("OWNER.ONE@GMAIL.COM", parsedEnv), true);
+  assert.equal(isAllowedOwnerEmail("owner.two@gmail.com", parsedEnv), true);
+  assert.equal(isAllowedOwnerEmail("third@example.com", parsedEnv), true);
+  assert.equal(isAllowedOwnerEmail("stranger@gmail.com", parsedEnv), false);
+
+  // 2. Google 16-char space-separated App Password is normalized, and 587+secure=true is rejected
+  setValidGmailSmtpEnv();
+  process.env.SMTP_PASS = "abcd efgh ijkl mnop";
+  const spacedPassCheck = validateGmailSmtpConfig(getEnv());
+  assert.equal(spacedPassCheck.ok, true);
+  assert.equal(spacedPassCheck.config.pass, "abcdefghijklmnop");
+
+  process.env.SMTP_PORT = "587";
+  process.env.SMTP_SECURE = "true";
+  const bad587Check = validateGmailSmtpConfig(getEnv());
+  assert.equal(bad587Check.ok, false);
+  assert.ok(bad587Check.missing.includes("SMTP_SECURE"));
+
+  // 3. Local HTTP cookies never force Secure when accessed on http://localhost even if SITE_URL is https://
+  resetTestEnv();
+  assert.equal(
+    isSecureCookieRequest(
+      makeReq({ headers: { host: "localhost:3000" } }),
+      getEnv({ ...process.env, NODE_ENV: "production", SITE_URL: "https://ankitrathodio.us.ci" })
+    ),
+    false
+  );
+  assert.equal(
+    isSecureCookieRequest(
+      makeReq({ headers: { host: "ankitrathodio.us.ci", "x-forwarded-proto": "https" } }),
+      getEnv({ ...process.env, NODE_ENV: "production", SITE_URL: "https://ankitrathodio.us.ci" })
+    ),
+    true
+  );
+
+  // 4. Default request-otp returns 503 when SMTP is not configured (EMAIL_PROVIDER=none)
+  const unconfiguredMailGate = createAdminGateHandler();
+  const smtpUnsetRes = makeRes();
+  await unconfiguredMailGate(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=request-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "owner@example.com" }
+    }),
+    smtpUnsetRes
+  );
+  assert.equal(smtpUnsetRes.statusCode, 503);
+  assert.match(smtpUnsetRes.json().error, /Emergency Recovery Key/i);
+
+  // 5. request-otp returns 502 if SMTP delivery fails for authorized owner without setting challenge cookie
+  setValidGmailSmtpEnv();
+  __resetMemoryRateLimitForTests();
+  const failedDeliveryGate = createAdminGateHandler({
+    sendOtpEmail: async () => ({ sent: false, provider: "gmail", error: "Email delivery failed." })
+  });
+  const failSendRes = makeRes();
+  await failedDeliveryGate(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=request-otp",
+      headers: { "content-type": "application/json" },
+      body: { email: "owner@example.com" }
+    }),
+    failSendRes
+  );
+  assert.equal(failSendRes.statusCode, 502);
+  assert.equal(failSendRes.getHeader("set-cookie"), undefined);
+
+  // 6. verify-otp accepts whitespace-padded pasted 6-digit code and distinguishes missing challenge cookie
+  const mockDb = createMockSupabase();
+  const gateWithMockMail = createAdminGateHandler({
+    getSupabase: () => mockDb,
+    sendOtpEmail: async () => ({ sent: true })
+  });
+  const env = getEnv();
+  const chal = createOtpChallenge({ email: "owner@example.com", env });
+  const { challengeCookie } = getGateCookieNames(makeReq(), env);
+  const chalHeader = serializeGateCookie(challengeCookie, chal.cookieValue, {
+    maxAgeSec: 300,
+    secure: true
+  }).split(";")[0];
+
+  const missingCookieRes = makeRes();
+  await gateWithMockMail(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json" },
+      body: { code: chal.otp }
+    }),
+    missingCookieRes
+  );
+  assert.equal(missingCookieRes.statusCode, 401);
+  assert.match(missingCookieRes.json().error, /Verification session missing/i);
+
+  const spacedCode = `${chal.otp.slice(0, 3)} ${chal.otp.slice(3)}`;
+  const spacedVerifyRes = makeRes();
+  await gateWithMockMail(
+    makeReq({
+      method: "POST",
+      url: "/api/admin-gate?action=verify-otp",
+      headers: { "content-type": "application/json", cookie: chalHeader },
+      body: { code: spacedCode }
+    }),
+    spacedVerifyRes
+  );
+  assert.equal(spacedVerifyRes.statusCode, 200);
+  assert.ok(spacedVerifyRes.getHeader("set-cookie"));
 });

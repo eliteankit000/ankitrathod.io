@@ -46,6 +46,19 @@ function verifySignedPayload(token, secret) {
 
 export function isSecureCookieRequest(req, env = getEnv()) {
   const proto = String(req.headers?.["x-forwarded-proto"] || "").toLowerCase();
+  const host = String(req.headers?.host || "").trim().toLowerCase();
+  const isLocalHttp =
+    (host === "localhost" ||
+      host.startsWith("localhost:") ||
+      host === "127.0.0.1" ||
+      host.startsWith("127.0.0.1:") ||
+      host === "[::1]" ||
+      host.startsWith("[::1]:")) &&
+    proto !== "https" &&
+    !req.socket?.encrypted;
+  if (isLocalHttp) {
+    return false;
+  }
   return env.siteUrl.startsWith("https://") || proto === "https" || env.nodeEnv === "production";
 }
 
@@ -279,7 +292,7 @@ export function verifyOtpSubmission({
   env = getEnv(),
   nowSec = Math.floor(Date.now() / 1000)
 }) {
-  const cleanCode = String(submittedCode || "").trim();
+  const cleanCode = String(submittedCode || "").replace(/\s+/g, "");
   if (!/^[0-9]{6}$/.test(cleanCode)) {
     return { ok: false, reason: "invalid_code_format" };
   }

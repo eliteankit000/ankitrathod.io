@@ -29,22 +29,52 @@ function normalizeOriginHost(val) {
   return clean ? `https://${clean}` : "";
 }
 
+function stripWrappingQuotes(raw) {
+  const trimmed = String(raw || "").trim();
+  if (
+    trimmed.length >= 2 &&
+    ((trimmed.startsWith('"') && trimmed.endsWith('"')) ||
+      (trimmed.startsWith("'") && trimmed.endsWith("'")))
+  ) {
+    return trimmed.slice(1, -1).trim();
+  }
+  return trimmed;
+}
+
 function parseCsvList(raw, { lowercase = false } = {}) {
   return Array.from(
     new Set(
-      String(raw || "")
+      stripWrappingQuotes(raw)
         .split(",")
-        .map((s) => (lowercase ? s.trim().toLowerCase() : s.trim()))
+        .map((s) => (lowercase ? stripWrappingQuotes(s).toLowerCase() : stripWrappingQuotes(s)))
+        .filter(Boolean)
+    )
+  );
+}
+
+function parseOwnerEmailList(raw) {
+  return Array.from(
+    new Set(
+      stripWrappingQuotes(raw)
+        .split(/[,;\r\n]+/)
+        .map((entry) => {
+          let clean = stripWrappingQuotes(entry);
+          const angleMatch = clean.match(/<([^<>]+)>$/);
+          if (angleMatch) {
+            clean = angleMatch[1].trim();
+          }
+          return clean.toLowerCase();
+        })
         .filter(Boolean)
     )
   );
 }
 
 export function getEnv(source = process.env) {
-  const siteUrl = (source.SITE_URL || "").trim().replace(/\/+$/, "");
-  const extraOrigins = (source.ALLOWED_ORIGINS || "")
+  const siteUrl = stripWrappingQuotes(source.SITE_URL).replace(/\/+$/, "");
+  const extraOrigins = stripWrappingQuotes(source.ALLOWED_ORIGINS)
     .split(",")
-    .map((s) => s.trim().replace(/\/+$/, ""))
+    .map((s) => stripWrappingQuotes(s).replace(/\/+$/, ""))
     .filter(Boolean);
 
   const vercelUrl = normalizeOriginHost(source.VERCEL_URL);
@@ -56,46 +86,46 @@ export function getEnv(source = process.env) {
   );
 
   const maxUploadMb = parsePositiveInt(source.MAX_UPLOAD_MB, 100, { min: 1, max: 500 });
-  const rawCashfreeEnv = (source.CASHFREE_ENV || "").trim().toLowerCase();
+  const rawCashfreeEnv = stripWrappingQuotes(source.CASHFREE_ENV).toLowerCase();
   const cashfreeEnv = rawCashfreeEnv === "production" ? "production" : "sandbox";
-  const cashfreeApiVersion = (source.CASHFREE_API_VERSION || "2025-01-01").trim() || "2025-01-01";
+  const cashfreeApiVersion = stripWrappingQuotes(source.CASHFREE_API_VERSION) || "2025-01-01";
 
-  const rawGateMode = (source.ADMIN_GATE_MODE || "otp").trim().toLowerCase();
+  const rawGateMode = (stripWrappingQuotes(source.ADMIN_GATE_MODE) || "otp").toLowerCase();
   const adminGateMode = ["otp", "cloudflare", "cloudflare+otp"].includes(rawGateMode)
     ? rawGateMode
     : "otp";
 
   return {
     nodeEnv: source.NODE_ENV || "development",
-    supabaseUrl: (source.SUPABASE_URL || "").trim().replace(/\/+$/, ""),
-    supabaseAnonKey: (source.SUPABASE_ANON_KEY || "").trim(),
-    supabaseServiceRoleKey: (source.SUPABASE_SERVICE_ROLE_KEY || "").trim(),
-    cashfreeAppId: (source.CASHFREE_APP_ID || "").trim(),
-    cashfreeSecretKey: (source.CASHFREE_SECRET_KEY || "").trim(),
+    supabaseUrl: stripWrappingQuotes(source.SUPABASE_URL).replace(/\/+$/, ""),
+    supabaseAnonKey: stripWrappingQuotes(source.SUPABASE_ANON_KEY),
+    supabaseServiceRoleKey: stripWrappingQuotes(source.SUPABASE_SERVICE_ROLE_KEY),
+    cashfreeAppId: stripWrappingQuotes(source.CASHFREE_APP_ID),
+    cashfreeSecretKey: stripWrappingQuotes(source.CASHFREE_SECRET_KEY),
     cashfreeEnv,
     cashfreeApiVersion,
-    turnstileSiteKey: (source.TURNSTILE_SITE_KEY || "").trim(),
-    turnstileSecretKey: (source.TURNSTILE_SECRET_KEY || "").trim(),
-    gaMeasurementId: (source.GA_MEASUREMENT_ID || "").trim(),
-    gaApiSecret: (source.GA_API_SECRET || "").trim(),
-    upstashUrl: (source.UPSTASH_REDIS_REST_URL || "").trim(),
-    upstashToken: (source.UPSTASH_REDIS_REST_TOKEN || "").trim(),
-    emailProvider: (source.EMAIL_PROVIDER || "none").trim().toLowerCase(),
-    emailFrom: (source.EMAIL_FROM || "").trim(),
-    smtpHost: (source.SMTP_HOST || "").trim(),
-    smtpPortRaw: (source.SMTP_PORT || "").trim(),
-    smtpPort: parsePositiveInt(source.SMTP_PORT, 0, { min: 1, max: 65535 }),
-    smtpSecureRaw: (source.SMTP_SECURE || "").trim().toLowerCase(),
-    smtpSecure: (source.SMTP_SECURE || "").trim().toLowerCase() === "true",
-    smtpUser: (source.SMTP_USER || "").trim(),
+    turnstileSiteKey: stripWrappingQuotes(source.TURNSTILE_SITE_KEY),
+    turnstileSecretKey: stripWrappingQuotes(source.TURNSTILE_SECRET_KEY),
+    gaMeasurementId: stripWrappingQuotes(source.GA_MEASUREMENT_ID),
+    gaApiSecret: stripWrappingQuotes(source.GA_API_SECRET),
+    upstashUrl: stripWrappingQuotes(source.UPSTASH_REDIS_REST_URL),
+    upstashToken: stripWrappingQuotes(source.UPSTASH_REDIS_REST_TOKEN),
+    emailProvider: (stripWrappingQuotes(source.EMAIL_PROVIDER) || "none").toLowerCase(),
+    emailFrom: stripWrappingQuotes(source.EMAIL_FROM),
+    smtpHost: stripWrappingQuotes(source.SMTP_HOST),
+    smtpPortRaw: stripWrappingQuotes(source.SMTP_PORT),
+    smtpPort: parsePositiveInt(stripWrappingQuotes(source.SMTP_PORT), 0, { min: 1, max: 65535 }),
+    smtpSecureRaw: stripWrappingQuotes(source.SMTP_SECURE).toLowerCase(),
+    smtpSecure: stripWrappingQuotes(source.SMTP_SECURE).toLowerCase() === "true",
+    smtpUser: stripWrappingQuotes(source.SMTP_USER),
     smtpPass: (source.SMTP_PASS || "").trim(),
     ipHashSecret: (source.IP_HASH_SECRET || "").trim(),
     customerAccessSecret: (source.CUSTOMER_ACCESS_SECRET || "").trim(),
     siteUrl,
     allowedOrigins,
-    trustCloudflareProxy: String(source.TRUST_CLOUDFLARE_PROXY || "").trim().toLowerCase() === "true",
+    trustCloudflareProxy: stripWrappingQuotes(source.TRUST_CLOUDFLARE_PROXY).toLowerCase() === "true",
     adminGateMode,
-    adminOwnerEmails: parseCsvList(source.ADMIN_OWNER_EMAIL, { lowercase: true }),
+    adminOwnerEmails: parseOwnerEmailList(source.ADMIN_OWNER_EMAIL),
     adminGateSecret: (source.ADMIN_GATE_SECRET || "").trim(),
     adminGateRecoveryKey: (source.ADMIN_GATE_RECOVERY_KEY || "").trim(),
     adminAllowedIps: parseCsvList(source.ADMIN_ALLOWED_IPS),
@@ -103,11 +133,10 @@ export function getEnv(source = process.env) {
       min: 15,
       max: 1440
     }),
-    cfAccessTeamDomain: (source.CF_ACCESS_TEAM_DOMAIN || "")
-      .trim()
+    cfAccessTeamDomain: stripWrappingQuotes(source.CF_ACCESS_TEAM_DOMAIN)
       .replace(/^https?:\/\//i, "")
       .replace(/\/+$/, ""),
-    cfAccessAud: (source.CF_ACCESS_AUD || "").trim(),
+    cfAccessAud: stripWrappingQuotes(source.CF_ACCESS_AUD),
     downloadExpiryDays: parsePositiveInt(source.DOWNLOAD_EXPIRY_DAYS, 7, { min: 1, max: 365 }),
     downloadMaxCount: parsePositiveInt(source.DOWNLOAD_MAX_COUNT, 5, { min: 1, max: 100 }),
     maxUploadMb,

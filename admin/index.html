@@ -72,7 +72,7 @@
   <form id="mfa-form" class="admin-form" novalidate>
    <div class="field">
     <label class="label" for="mfa-code">6-Digit TOTP Code</label>
-    <input id="mfa-code" name="code" type="text" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" placeholder="123456" required>
+    <input id="mfa-code" name="code" type="text" inputmode="numeric" pattern="[0-9\s]{6,12}" maxlength="12" autocomplete="one-time-code" placeholder="123456" required>
    </div>
    <div class="modal-actions">
     <button class="btn" type="submit">Verify &amp; Enter</button>

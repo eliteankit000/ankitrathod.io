@@ -52,6 +52,12 @@
     const data = await res.json().catch(() => ({}));
     if (res.status === 401) {
       const msg = data.error || "Your admin session timed out. Please sign in again.";
+      if (/owner verification/i.test(msg)) {
+        window.location.replace("/admin");
+        const err = new Error(msg);
+        err.handled = true;
+        throw err;
+      }
       await handleSignOut(msg);
       const err = new Error(msg);
       err.handled = true;
@@ -198,7 +204,14 @@
     const { error } = await supabaseClient.auth.signInWithPassword({ email, password });
     if (error) {
       let msg = "Invalid credentials or account disabled.";
-      if (error.code === "email_not_confirmed" || /not confirmed/i.test(error.message || "")) {
+      if (
+        error.name === "AuthRetryableFetchError" ||
+        error.status === 0 ||
+        (Number(error.status) >= 500) ||
+        /failed to fetch|network|fetch failed|timeout/i.test(error.message || "")
+      ) {
+        msg = "Cannot reach Supabase authentication service. Check that your Supabase project is active and reachable.";
+      } else if (error.code === "email_not_confirmed" || /not confirmed/i.test(error.message || "")) {
         msg = "Email address is not confirmed. In Supabase Authentication -> Users, confirm the admin user first.";
       } else if (error.status === 429 || error.code === "over_request_rate_limit") {
         msg = "Too many login attempts. Please wait a minute and try again.";
@@ -213,7 +226,7 @@
 
   async function handleMfaSubmit(e) {
     e.preventDefault();
-    const code = $("#mfa-code").value.trim();
+    const code = $("#mfa-code").value.replace(/\s+/g, "");
     if (!/^[0-9]{6}$/.test(code) || !pendingEnrollFactorId) {
       setStatus("#mfa-status", "Enter a valid 6-digit code from your authenticator app.", true);
       return;
@@ -224,7 +237,18 @@
       code
     });
     if (error) {
-      setStatus("#mfa-status", "Incorrect or expired TOTP code.", true);
+      const isFetchErr =
+        error.name === "AuthRetryableFetchError" ||
+        error.status === 0 ||
+        Number(error.status) >= 500 ||
+        /failed to fetch|network|fetch failed|timeout/i.test(error.message || "");
+      setStatus(
+        "#mfa-status",
+        isFetchErr
+          ? "Cannot reach Supabase authentication service. Check that your Supabase project is active."
+          : "Incorrect or expired TOTP code.",
+        true
+      );
       return;
     }
     const { data: sessionData } = await supabaseClient.auth.getSession();

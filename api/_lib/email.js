@@ -69,8 +69,16 @@ export function validateGmailSmtpConfig(env = getEnv()) {
   const userAddress = extractEmailAddress(userRaw);
   if (!userRaw || !userAddress || userRaw.includes("<")) missing.push("SMTP_USER");
 
-  const pass = String(env.smtpPass || "").trim();
-  if (!pass) missing.push("SMTP_PASS");
+  let pass = String(env.smtpPass || "").trim();
+  if (!pass) {
+    missing.push("SMTP_PASS");
+  } else if (
+    host.toLowerCase() === "smtp.gmail.com" &&
+    /^[A-Za-z0-9]{4}(?:\s+[A-Za-z0-9]{4}){3}$/.test(pass)
+  ) {
+    // Google displays 16-character App Passwords in 4x4 space-separated groups.
+    pass = pass.replace(/\s+/g, "");
+  }
 
   if (missing.length > 0) {
     return {
@@ -89,6 +97,16 @@ export function validateGmailSmtpConfig(env = getEnv()) {
       provider: "gmail",
       missing: ["SMTP_SECURE"],
       error: "SMTP_SECURE must be \"true\" when using smtp.gmail.com on port 465."
+    };
+  }
+
+  if (host.toLowerCase() === "smtp.gmail.com" && portNum === 587 && secure) {
+    return {
+      ok: false,
+      disabled: false,
+      provider: "gmail",
+      missing: ["SMTP_SECURE"],
+      error: "SMTP_SECURE must be \"false\" when using smtp.gmail.com on port 587 (STARTTLS)."
     };
   }
 
