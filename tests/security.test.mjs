@@ -3957,6 +3957,7 @@ test("Admin panel and access gate synchronize official brand logo, favicons, and
   assert.ok(gateRes.bodyText.includes("/assets/favicon-32x32.png?v=3"));
   assert.ok(gateRes.bodyText.includes("/assets/brand-logo.webp?v=3"));
   assert.ok(String(gateRes.getHeader("content-security-policy")).includes("img-src 'self'"));
+  assert.ok(gateRes.bodyText.includes('pattern="[0-9\\s]{6,12}"'));
   assert.equal(gateRes.bodyText.includes("Admin Sign In"), false);
 });
 

@@ -62,7 +62,7 @@ function renderNeutralGateHtml({ status = 401, mode = "otp", reason = "" } = {})
     </form>
     <form id="gate-verify-form" class="gate-form" hidden novalidate>
       <label for="gate-code">6-Digit Access Code</label>
-      <input id="gate-code" name="code" type="text" inputmode="numeric" pattern="[0-9\s]{6,12}" maxlength="12" autocomplete="one-time-code" placeholder="123456" required>
+      <input id="gate-code" name="code" type="text" inputmode="numeric" pattern="[0-9\\s]{6,12}" maxlength="12" autocomplete="one-time-code" placeholder="123456" required>
       <button type="submit">Continue</button>
     </form>
     <details class="gate-recovery">
