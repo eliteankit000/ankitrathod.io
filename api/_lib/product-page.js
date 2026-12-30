@@ -5,12 +5,15 @@ import { getEnv } from "./env.js";
 import { applySecurityHeaders, handleRouteError, sendError } from "./http.js";
 import { enforceRateLimit } from "./ratelimit.js";
 import { getServiceSupabase } from "./supabase.js";
+import { buildPublicThumbnailUrl, isMissingThumbnailColumnError } from "./validation.js";
 
 const SLUG_RE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
-const STOREFRONT_CSP =
-  "default-src 'self'; script-src 'self' https://sdk.cashfree.com https://challenges.cloudflare.com https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: https://*.cashfree.com https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com; connect-src 'self' https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://challenges.cloudflare.com https://www.google-analytics.com https://region1.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com; frame-src 'self' https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self' https:; frame-ancestors 'none'; upgrade-insecure-requests";
+function getStorefrontCsp(env) {
+  const supabaseOrigin = env?.supabaseUrl || "https://iqoixboqgjsesjzuojlf.supabase.co";
+  return `default-src 'self'; script-src 'self' https://sdk.cashfree.com https://challenges.cloudflare.com https://www.googletagmanager.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: ${supabaseOrigin} https://*.cashfree.com https://www.google-analytics.com https://*.google-analytics.com https://www.googletagmanager.com; connect-src 'self' https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://challenges.cloudflare.com https://www.google-analytics.com https://region1.google-analytics.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com; frame-src 'self' https://sdk.cashfree.com https://api.cashfree.com https://sandbox.cashfree.com https://payments.cashfree.com https://payments-test.cashfree.com https://challenges.cloudflare.com; object-src 'none'; base-uri 'self'; form-action 'self' https:; frame-ancestors 'none'; upgrade-insecure-requests`;
+}
 
 function extractProductParam(req) {
   if (req.query && Object.prototype.hasOwnProperty.call(req.query, "product")) {
@@ -118,12 +121,13 @@ export function createProductPageHandler({
 
       const rawHtml = fs.readFileSync(htmlPath, "utf8");
       const env = getEnv();
+      const storefrontCsp = getStorefrontCsp(env);
       const baseOrigin = resolvePublicOrigin(req, env);
       const { provided: hasProductParam, value: rawParam } = extractProductParam(req);
 
       if (!hasProductParam) {
         applySecurityHeaders(res, {
-          csp: STOREFRONT_CSP,
+          csp: storefrontCsp,
           cacheControl: "public, s-maxage=30, stale-while-revalidate=60"
         });
         res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
@@ -140,12 +144,21 @@ export function createProductPageHandler({
       let product = null;
       if (isSlug || isUuid) {
         const supabase = getSupabase(env);
-        const { data, error } = await supabase
+        let { data, error } = await supabase
           .from("products")
-          .select("id, slug, name, category, description, price_paise, currency, is_free")
+          .select("id, slug, name, category, description, price_paise, currency, is_free, thumbnail_path")
           .eq("status", "published")
           .eq(isUuid ? "id" : "slug", isUuid ? normalized.toLowerCase() : normalized)
           .maybeSingle();
+
+        if (error && isMissingThumbnailColumnError(error)) {
+          ({ data, error } = await supabase
+            .from("products")
+            .select("id, slug, name, category, description, price_paise, currency, is_free")
+            .eq("status", "published")
+            .eq(isUuid ? "id" : "slug", isUuid ? normalized.toLowerCase() : normalized)
+            .maybeSingle());
+        }
 
         if (error) throw error;
         product = data || null;
@@ -160,7 +173,7 @@ export function createProductPageHandler({
           robots: "noindex, nofollow"
         });
         applySecurityHeaders(res, {
-          csp: STOREFRONT_CSP,
+          csp: storefrontCsp,
           cacheControl: "no-store, no-cache, must-revalidate, private"
         });
         res.setHeader("X-Robots-Tag", "noindex, nofollow");
@@ -173,15 +186,16 @@ export function createProductPageHandler({
 
       const priceLabel = formatInrPlain(product.price_paise);
       const cleanDesc = String(product.description || "").replace(/\s+/g, " ").trim().slice(0, 220);
+      const customThumbUrl = buildPublicThumbnailUrl(product.thumbnail_path, env.supabaseUrl);
       const productHtml = injectProductMeta(rawHtml, {
         title: `${product.name} (${priceLabel}) — Ankit Rathod`,
         description: cleanDesc || `${product.name} digital playbook by Ankit Rathod.`,
         canonicalUrl: `${baseOrigin}/products/${encodeURIComponent(product.slug)}`,
-        ogImageUrl: `${baseOrigin}/assets/og-card.png`
+        ogImageUrl: customThumbUrl || `${baseOrigin}/assets/og-card.png`
       });
 
       applySecurityHeaders(res, {
-        csp: STOREFRONT_CSP,
+        csp: storefrontCsp,
         cacheControl: "public, s-maxage=30, stale-while-revalidate=60"
       });
       res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");

@@ -1,5 +1,9 @@
 /* Storefront runtime — pure DOM/textContent, zero innerHTML, strict CSP compliant */
 (function () {
+  // Optional fallback image URL overrides keyed by product slug.
+  // Admin-uploaded custom thumbnails (product.thumbnail_url) take precedence automatically.
+  const PRODUCT_THUMBNAIL_IMAGES = {};
+
   const INSTAGRAM_URL = "https://www.instagram.com/ankitrathod.io/";
   const $ = (s) => document.querySelector(s);
   const $$ = (s) => document.querySelectorAll(s);
@@ -430,9 +434,7 @@
     elNode.classList.toggle("err", Boolean(isError));
   }
 
-  function buildProductCard(product, index = 0) {
-    const card = el("article", "card reveal");
-    const plinth = el("div", "plinth");
+  function appendFallbackBookCover(container, product) {
     const book = el("div", "book");
     const face = el("div");
 
@@ -448,7 +450,41 @@
       el("span", "", "Ankit Rathod")
     );
     book.append(face);
-    plinth.append(book);
+    container.append(book);
+  }
+
+  function buildProductCard(product, index = 0) {
+    const card = el("article", "card reveal");
+    const plinth = el("div", "plinth card-thumb");
+    const thumbUrl = String(
+      product.thumbnail_url || PRODUCT_THUMBNAIL_IMAGES[product.slug] || ""
+    ).trim();
+
+    if (thumbUrl) {
+      plinth.classList.add("has-image");
+      const img = el("img", "card-thumb-img");
+      img.src = thumbUrl;
+      img.alt = product.name || "Digital playbook";
+      const firstScreenCount = window.matchMedia?.("(max-width: 700px)").matches
+        ? 1
+        : window.matchMedia?.("(max-width: 1024px)").matches
+        ? 2
+        : 3;
+      img.loading = index >= firstScreenCount ? "lazy" : "eager";
+      img.decoding = "async";
+      img.addEventListener(
+        "error",
+        () => {
+          img.remove();
+          plinth.classList.remove("has-image");
+          appendFallbackBookCover(plinth, product);
+        },
+        { once: true }
+      );
+      plinth.append(img);
+    } else {
+      appendFallbackBookCover(plinth, product);
+    }
 
     const body = el("div", "body");
     body.append(

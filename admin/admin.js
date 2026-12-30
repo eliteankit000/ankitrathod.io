@@ -10,11 +10,14 @@
     formatInr,
     formatBytes,
     slugify,
+    setSavedThumbnailUrl,
+    getSavedThumbnailUrl,
     updateLivePreview,
     initSwatches,
     resetProductForm,
     populateProductForm,
     validateFileClientSide,
+    validateThumbnailClientSide,
     loadDashboard,
     loadOrders,
     loadSubscribers,
@@ -280,6 +283,7 @@
     const textColor = $("#prod-text-hex").value.trim().toUpperCase();
     const status = $("#prod-status").value;
     const file = $("#prod-file").files[0] || null;
+    const thumbFile = $("#prod-thumbnail")?.files?.[0] || null;
 
     if (!name || !category || !description || !labelText) {
       setStatus("#product-form-status", "All product fields are required.", true);
@@ -306,6 +310,12 @@
       if (file) {
         setStatus("#product-form-status", "Validating file signature…", false);
         validatedMime = await validateFileClientSide(file, config.maxUploadMb || 100);
+      }
+
+      let validatedThumbMime = null;
+      if (thumbFile) {
+        setStatus("#product-form-status", "Validating thumbnail image…", false);
+        validatedThumbMime = await validateThumbnailClientSide(thumbFile, 5);
       }
 
       const existing = id ? currentProducts.find((p) => p.id === id) : null;
@@ -382,6 +392,34 @@
         });
       }
 
+      if (thumbFile) {
+        setStatus("#product-form-status", "Preparing thumbnail upload…", false);
+        const prepThumb = await apiAdmin("POST", "prepare-thumbnail", {
+          product_id: productId,
+          original_name: thumbFile.name,
+          mime_type: validatedThumbMime,
+          size_bytes: thumbFile.size
+        });
+
+        setStatus("#product-form-status", "Uploading custom thumbnail…", false);
+        const { error: thumbUploadErr } = await supabaseClient.storage
+          .from("product-covers")
+          .uploadToSignedUrl(prepThumb.storage_path, prepThumb.token, thumbFile, {
+            contentType: validatedThumbMime,
+            upsert: false
+          });
+        if (thumbUploadErr) throw thumbUploadErr;
+
+        setStatus("#product-form-status", "Verifying thumbnail image on server…", false);
+        await apiAdmin("POST", "finalize-thumbnail", {
+          product_id: productId,
+          storage_path: prepThumb.storage_path,
+          original_name: thumbFile.name,
+          mime_type: validatedThumbMime,
+          size_bytes: thumbFile.size
+        });
+      }
+
       await loadProducts();
       resetProductForm(currentProducts.length);
       setStatus("#product-form-status", "Product saved successfully.", false);
@@ -392,17 +430,66 @@
     }
   }
 
+  function buildAdminThumbnailUrl(thumbnailPath) {
+    if (!thumbnailPath || !config.supabaseUrl) return null;
+    const base = String(config.supabaseUrl).replace(/\/+$/, "");
+    return `${base}/storage/v1/object/public/product-covers/${encodeURIComponent(thumbnailPath)}`;
+  }
+
+  async function handleRemoveThumbnail() {
+    const productId = $("#prod-id").value.trim();
+    if (!productId || !getSavedThumbnailUrl()) {
+      if ($("#prod-thumbnail")) $("#prod-thumbnail").value = "";
+      updateLivePreview();
+      return;
+    }
+    const btn = $("#remove-thumbnail-btn");
+    if (btn) btn.disabled = true;
+    setStatus("#product-form-status", "Removing custom thumbnail…", false);
+    try {
+      await apiAdmin("POST", "remove-thumbnail", { product_id: productId });
+      if ($("#prod-thumbnail")) $("#prod-thumbnail").value = "";
+      setSavedThumbnailUrl(null);
+      if ($("#current-thumbnail-info")) {
+        $("#current-thumbnail-info").textContent = "Using generated book cover fallback.";
+      }
+      if (btn) btn.hidden = true;
+      updateLivePreview();
+      await loadProducts();
+      setStatus("#product-form-status", "Custom thumbnail removed.", false);
+    } catch (err) {
+      if (!err?.handled) {
+        setStatus("#product-form-status", err.message || "Could not remove thumbnail.", true);
+      }
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   async function loadProducts() {
-    const { data, error } = await supabaseClient
+    let { data, error } = await supabaseClient
       .from("products")
       .select(
-        "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, product_files(id, original_name, size_bytes)"
+        "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, thumbnail_path, product_files(id, original_name, size_bytes)"
       )
       .order("sort_order", { ascending: true })
       .order("created_at", { ascending: true });
 
+    if (error && /thumbnail_path/i.test(error.message || "")) {
+      ({ data, error } = await supabaseClient
+        .from("products")
+        .select(
+          "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, product_files(id, original_name, size_bytes)"
+        )
+        .order("sort_order", { ascending: true })
+        .order("created_at", { ascending: true }));
+    }
+
     if (error) throw error;
-    currentProducts = data || [];
+    currentProducts = (data || []).map((p) => ({
+      ...p,
+      thumbnail_url: buildAdminThumbnailUrl(p.thumbnail_path)
+    }));
     const tbody = $("#products-table-body");
     tbody.textContent = "";
 
@@ -426,7 +513,10 @@
       orderTd.append(orderGroup);
 
       const titleTd = el("td");
-      titleTd.append(el("strong", "", p.name), el("div", "sm-note", p.category));
+      titleTd.append(
+        el("strong", "", p.name),
+        el("div", "sm-note", `${p.category} · ${p.thumbnail_url ? "Custom thumbnail" : "Book cover"}`)
+      );
 
       const fileTd = el("td", "", fileRow ? `${fileRow.original_name} (${formatBytes(fileRow.size_bytes)})` : "None");
 
@@ -750,6 +840,20 @@
       });
       $("#prod-text-mode").addEventListener("change", updateLivePreview);
       $("#prod-text-hex").addEventListener("input", updateLivePreview);
+      $("#prod-thumbnail")?.addEventListener("change", async (e) => {
+        const chosen = e.currentTarget.files?.[0] || null;
+        if (chosen) {
+          try {
+            await validateThumbnailClientSide(chosen, 5);
+            setStatus("#product-form-status", "", false);
+          } catch (err) {
+            e.currentTarget.value = "";
+            setStatus("#product-form-status", err.message, true);
+          }
+        }
+        updateLivePreview();
+      });
+      $("#remove-thumbnail-btn")?.addEventListener("click", handleRemoveThumbnail);
 
       $("#reset-product-form-btn").addEventListener("click", () =>
         resetProductForm(currentProducts.length)

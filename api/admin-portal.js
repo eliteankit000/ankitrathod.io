@@ -34,7 +34,7 @@ const GATE_PAGE_CSP =
 
 function getAdminPortalCsp(env) {
   const supabaseOrigin = env.supabaseUrl || "https://iqoixboqgjsesjzuojlf.supabase.co";
-  return `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data:; connect-src 'self' ${supabaseOrigin}; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests`;
+  return `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com; img-src 'self' data: blob: ${supabaseOrigin}; connect-src 'self' ${supabaseOrigin}; frame-src 'none'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; upgrade-insecure-requests`;
 }
 
 function renderNeutralGateHtml({ status = 401, mode = "otp", reason = "" } = {}) {

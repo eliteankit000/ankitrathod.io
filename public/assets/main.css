@@ -50,7 +50,7 @@ nav a:hover,.nav-link:hover{border-color:var(--gold);opacity:.78}
 .s1{left:5%;top:9%;transform:rotate(-6deg)}
 .s2{right:3%;bottom:4%;transform:rotate(5deg);text-align:right;justify-content:flex-end}
 .s2 i{align-self:flex-end}.s1 b,.s2 b{font-size:3.4cqw}.s1 b{max-width:6em}.s2 b{margin-left:auto;max-width:6em}
-@media(min-width:1025px){.grid.four{grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}.four .body{padding:22px}.four .plinth{padding:32px 14% 36px}}
+@media(min-width:1025px){.grid.four{grid-template-columns:repeat(4,minmax(0,1fr));gap:20px}.four .body{padding:22px}.four .plinth{padding:32px 14% 36px}.four .plinth.card-thumb{padding:0}}
 /* book covers */
 .book{position:relative;aspect-ratio:3/4;container-type:inline-size;box-shadow:1.5px 0 0 #fff8,3px 1px 0 #d8d1c3,5px 2px 0 #f4efe5,6px 3px 0 #cfc8ba,0 22px 36px -10px rgba(30,22,8,.34)}
 .book>div{position:absolute;inset:0;padding:11cqw 10cqw 9cqw 13cqw;display:flex;flex-direction:column;background:var(--c,#EDE4D0);color:var(--t,#171717)}
@@ -74,10 +74,14 @@ nav a:hover,.nav-link:hover{border-color:var(--gold);opacity:.78}
 .tilt .book{transform:rotateY(-17deg) rotateX(2deg);transition:transform .5s}
 .tilt:hover .book{transform:rotateY(-7deg)}
 .grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px}
-.card{display:flex;flex-direction:column;border:1px solid var(--line);background:#FBFAF6;transition:border-color .3s,transform .3s}
+.card{display:flex;flex-direction:column;border:1px solid var(--line);background:#FBFAF6;overflow:hidden;transition:border-color .3s,transform .3s}
 .card:hover{border-color:var(--gold);transform:translateY(-4px)}
 .plinth{background:var(--soft);padding:44px 18% 48px}
+.plinth.card-thumb{width:100%;aspect-ratio:1/1;overflow:hidden;padding:0;display:grid;place-items:center}
+.plinth.card-thumb.has-image{background:transparent;display:block}
+.card-thumb-img{display:block;width:100%;height:100%;object-fit:cover;object-position:center}
 .plinth .book{transition:transform .35s}
+.plinth.card-thumb .book{width:58%;aspect-ratio:3/4}
 .card:hover .book{transform:translateY(-6px)}
 .body{padding:28px;display:flex;flex-direction:column;gap:14px;flex:1}
 .body p{color:var(--mute);font-size:15.5px}

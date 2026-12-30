@@ -11,7 +11,7 @@
 <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16x16.png?v=3">
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=3">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
-<link rel="stylesheet" href="/assets/main.css?v=6">
+<link rel="stylesheet" href="/assets/main.css?v=7">
 <link rel="stylesheet" href="/admin/admin.css">
 <script src="/vendor/supabase.js" defer></script>
 <script src="/admin/admin-helpers.js" defer></script>
@@ -195,6 +195,14 @@
         <p id="current-file-info" class="sm-note"></p>
        </div>
       </div>
+      <div class="field">
+       <label class="label" for="prod-thumbnail">Custom Thumbnail (1:1 .jpg, .png, or .webp, recommended 1080 &times; 1080 px, max 5 MB)</label>
+       <input id="prod-thumbnail" name="thumbnail" type="file" accept=".jpg,.jpeg,.png,.webp,image/jpeg,image/png,image/webp">
+       <div class="thumb-meta-row">
+        <p id="current-thumbnail-info" class="sm-note">Using generated book cover fallback.</p>
+        <button id="remove-thumbnail-btn" class="btn ghost btn-sm" type="button" hidden>Remove Thumbnail</button>
+       </div>
+      </div>
       <div class="modal-actions">
        <button id="save-product-btn" class="btn" type="submit">Save Product</button>
       </div>
@@ -204,9 +212,10 @@
 
     <!-- Live Storefront Card Preview -->
     <div class="admin-card preview-pane">
-     <p class="label">Live Book-Cover Preview</p>
+     <p class="label">Live Card Preview</p>
      <article class="card preview-card">
-      <div class="plinth">
+      <div class="plinth card-thumb" id="preview-thumb-box">
+       <img id="preview-thumb-img" class="card-thumb-img" alt="Selected product thumbnail preview" hidden>
        <div class="book" id="preview-book" aria-hidden="true">
         <div>
          <span id="preview-cover-label">Business pack</span>

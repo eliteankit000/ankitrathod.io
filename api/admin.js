@@ -22,9 +22,15 @@ import { enforceRateLimit } from "./_lib/ratelimit.js";
 import { dispatchGa4OrderRefund } from "./_lib/ga4.js";
 import { requireAdminSession } from "./_lib/supabase.js";
 import {
+  buildPublicThumbnailUrl,
+  detectImageMagicBytes,
   detectMagicBytes,
   formatZodError,
+  isMissingThumbnailColumnError,
+  MAX_THUMBNAIL_BYTES,
+  THUMBNAIL_UUID_PATH_RE,
   uuidSchema,
+  validateThumbnailMetadata,
   validateUploadMetadata
 } from "./_lib/validation.js";
 
@@ -43,6 +49,20 @@ const finalizeUploadSchema = z.object({
   original_name: z.string().trim().min(1).max(255),
   mime_type: z.string().trim().min(1).max(100),
   size_bytes: z.number().int().positive()
+});
+
+const prepareThumbnailSchema = prepareUploadSchema;
+
+const finalizeThumbnailSchema = z.object({
+  product_id: uuidSchema,
+  storage_path: z.string().trim().regex(THUMBNAIL_UUID_PATH_RE, "Invalid thumbnail storage path."),
+  original_name: z.string().trim().min(1).max(255),
+  mime_type: z.string().trim().min(1).max(100),
+  size_bytes: z.number().int().positive()
+});
+
+const removeThumbnailSchema = z.object({
+  product_id: uuidSchema
 });
 
 const orderActionSchema = z.object({
@@ -101,7 +121,12 @@ async function writeAuditLog(supabase, actorId, action, entity, entityId, metada
  * Streams an object from Storage via signed URL, checks first bytes for %PDF- or PK magic bytes,
  * verifies exact byte length <= maxBytes, and computes SHA-256 without buffering 100 MB in RAM.
  */
-export async function inspectUploadedObjectStream(readableStream, expectedKind, maxBytes) {
+export async function inspectUploadedObjectStream(
+  readableStream,
+  expectedKind,
+  maxBytes,
+  detectFn = detectMagicBytes
+) {
   const hash = crypto.createHash("sha256");
   const headChunks = [];
   let headLength = 0;
@@ -126,7 +151,7 @@ export async function inspectUploadedObjectStream(readableStream, expectedKind, 
   }
 
   const head = Buffer.concat(headChunks);
-  const detected = detectMagicBytes(head);
+  const detected = detectFn(head);
   if (!detected || detected !== expectedKind) {
     return {
       valid: false,
@@ -443,6 +468,185 @@ export function createAdminHandler({
         return sendJson(res, 200, { ok: true, file: savedFile });
       }
 
+      if (action === "prepare-thumbnail") {
+        const parsed = prepareThumbnailSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+        const {
+          product_id: productId,
+          original_name: originalName,
+          mime_type: mimeType,
+          size_bytes: sizeBytes
+        } = parsed.data;
+
+        const metaCheck = validateThumbnailMetadata({
+          filename: originalName,
+          mimeType,
+          sizeBytes,
+          maxBytes: MAX_THUMBNAIL_BYTES
+        });
+        if (!metaCheck.valid) {
+          throw new HttpError(400, metaCheck.error);
+        }
+
+        const { data: product, error: prodErr } = await supabase
+          .from("products")
+          .select("id")
+          .eq("id", productId)
+          .maybeSingle();
+        if (prodErr) throw prodErr;
+        if (!product) {
+          throw new HttpError(404, "Product not found.");
+        }
+
+        const storagePath = `${crypto.randomUUID()}${metaCheck.ext}`;
+        const { data: signedUpload, error: uploadErr } = await supabase.storage
+          .from("product-covers")
+          .createSignedUploadUrl(storagePath);
+
+        if (uploadErr || !signedUpload) {
+          throw new HttpError(500, "Could not create signed thumbnail upload URL.");
+        }
+
+        return sendJson(res, 200, {
+          storage_path: storagePath,
+          signed_url: signedUpload.signedUrl,
+          token: signedUpload.token,
+          max_bytes: MAX_THUMBNAIL_BYTES,
+          mime_type: metaCheck.canonicalMime
+        });
+      }
+
+      if (action === "finalize-thumbnail") {
+        const parsed = finalizeThumbnailSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+        const {
+          product_id: productId,
+          storage_path: storagePath,
+          original_name: originalName,
+          mime_type: mimeType,
+          size_bytes: sizeBytes
+        } = parsed.data;
+
+        const metaCheck = validateThumbnailMetadata({
+          filename: originalName,
+          mimeType,
+          sizeBytes,
+          maxBytes: MAX_THUMBNAIL_BYTES
+        });
+        if (!metaCheck.valid) {
+          await supabase.storage.from("product-covers").remove([storagePath]).catch(() => {});
+          throw new HttpError(400, metaCheck.error);
+        }
+
+        let { data: product, error: prodErr } = await supabase
+          .from("products")
+          .select("id, thumbnail_path")
+          .eq("id", productId)
+          .maybeSingle();
+        if (prodErr && isMissingThumbnailColumnError(prodErr)) {
+          await supabase.storage.from("product-covers").remove([storagePath]).catch(() => {});
+          throw new HttpError(
+            409,
+            "Database thumbnail migration (202612300001_product_thumbnails.sql) is required before uploading custom thumbnails."
+          );
+        }
+        if (prodErr) throw prodErr;
+        if (!product) {
+          await supabase.storage.from("product-covers").remove([storagePath]).catch(() => {});
+          throw new HttpError(404, "Product not found.");
+        }
+
+        const { data: signedRead, error: signedErr } = await supabase.storage
+          .from("product-covers")
+          .createSignedUrl(storagePath, 60);
+        if (signedErr || !signedRead?.signedUrl) {
+          throw new HttpError(400, "Uploaded thumbnail not found in storage.");
+        }
+
+        let inspected;
+        try {
+          const stream = await fetchSignedStream(signedRead.signedUrl);
+          inspected = await inspectUploadedObjectStream(
+            stream,
+            metaCheck.kind,
+            MAX_THUMBNAIL_BYTES,
+            detectImageMagicBytes
+          );
+        } catch (err) {
+          await supabase.storage.from("product-covers").remove([storagePath]).catch(() => {});
+          throw err;
+        }
+
+        if (!inspected.valid) {
+          await supabase.storage.from("product-covers").remove([storagePath]).catch(() => {});
+          throw new HttpError(400, inspected.error);
+        }
+
+        const { error: updateErr } = await supabase
+          .from("products")
+          .update({ thumbnail_path: storagePath })
+          .eq("id", productId);
+
+        if (updateErr) {
+          await supabase.storage.from("product-covers").remove([storagePath]).catch(() => {});
+          throw updateErr;
+        }
+
+        if (product.thumbnail_path && product.thumbnail_path !== storagePath) {
+          await supabase.storage.from("product-covers").remove([product.thumbnail_path]).catch(() => {});
+        }
+
+        await writeAuditLog(supabase, user.id, "upload_thumbnail", "product", productId, {
+          size_bytes: inspected.sizeBytes,
+          mime_type: metaCheck.canonicalMime,
+          sha256: inspected.sha256
+        });
+
+        return sendJson(res, 200, {
+          ok: true,
+          thumbnail_path: storagePath,
+          thumbnail_url: buildPublicThumbnailUrl(storagePath, env.supabaseUrl)
+        });
+      }
+
+      if (action === "remove-thumbnail") {
+        const parsed = removeThumbnailSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+
+        const productId = parsed.data.product_id;
+        let { data: product, error: prodErr } = await supabase
+          .from("products")
+          .select("id, thumbnail_path")
+          .eq("id", productId)
+          .maybeSingle();
+        if (prodErr && isMissingThumbnailColumnError(prodErr)) {
+          return sendJson(res, 200, { ok: true });
+        }
+        if (prodErr) throw prodErr;
+        if (!product) {
+          throw new HttpError(404, "Product not found.");
+        }
+
+        const { error: clearErr } = await supabase
+          .from("products")
+          .update({ thumbnail_path: null })
+          .eq("id", productId);
+        if (clearErr) throw clearErr;
+
+        if (product.thumbnail_path) {
+          await supabase.storage.from("product-covers").remove([product.thumbnail_path]).catch(() => {});
+        }
+
+        await writeAuditLog(supabase, user.id, "remove_thumbnail", "product", productId);
+        return sendJson(res, 200, { ok: true });
+      }
+
       if (action === "resend-link") {
         const parsed = orderActionSchema.safeParse(body);
         if (!parsed.success) {
@@ -627,11 +831,18 @@ export function createAdminHandler({
         if (!parsed.success) throw new HttpError(400, formatZodError(parsed.error));
 
         const productId = parsed.data.product_id;
-        const { data: product, error: prodErr } = await supabase
+        let { data: product, error: prodErr } = await supabase
           .from("products")
-          .select("id, name, slug, status")
+          .select("id, name, slug, status, thumbnail_path")
           .eq("id", productId)
           .maybeSingle();
+        if (prodErr && isMissingThumbnailColumnError(prodErr)) {
+          ({ data: product, error: prodErr } = await supabase
+            .from("products")
+            .select("id, name, slug, status")
+            .eq("id", productId)
+            .maybeSingle());
+        }
         if (prodErr) throw prodErr;
         if (!product) {
           throw new HttpError(404, "Product not found.");
@@ -697,6 +908,9 @@ export function createAdminHandler({
             storageDeleted = false;
             console.error("[admin] failed to remove deleted product storage object:", rmErr.message || "Unknown");
           }
+        }
+        if (product.thumbnail_path) {
+          await supabase.storage.from("product-covers").remove([product.thumbnail_path]).catch(() => {});
         }
 
         await writeAuditLog(supabase, user.id, "delete_product", "product", productId, {

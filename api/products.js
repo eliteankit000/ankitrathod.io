@@ -1,8 +1,10 @@
 import path from "node:path";
+import { getEnv } from "./_lib/env.js";
 import { enforceHttpGuard, handleRouteError, sendJson } from "./_lib/http.js";
 import { createProductPageHandler } from "./_lib/product-page.js";
 import { enforceRateLimit } from "./_lib/ratelimit.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
+import { buildPublicThumbnailUrl, isMissingThumbnailColumnError } from "./_lib/validation.js";
 
 function isHtmlViewRequest(req) {
   if (req.query?.view !== undefined) {
@@ -44,15 +46,27 @@ export function createProductsHandler({
         return;
       }
 
-      const supabase = getSupabase();
-      const { data: products, error } = await supabase
+      const env = getEnv();
+      const supabase = getSupabase(env);
+      let { data: products, error } = await supabase
         .from("products")
         .select(
-          "id, slug, name, category, description, label_text, price_paise, currency, color, text_color, is_free, sort_order, product_files(id)"
+          "id, slug, name, category, description, label_text, price_paise, currency, color, text_color, is_free, sort_order, thumbnail_path, product_files(id)"
         )
         .eq("status", "published")
         .order("sort_order", { ascending: true })
         .order("created_at", { ascending: true });
+
+      if (error && isMissingThumbnailColumnError(error)) {
+        ({ data: products, error } = await supabase
+          .from("products")
+          .select(
+            "id, slug, name, category, description, label_text, price_paise, currency, color, text_color, is_free, sort_order, product_files(id)"
+          )
+          .eq("status", "published")
+          .order("sort_order", { ascending: true })
+          .order("created_at", { ascending: true }));
+      }
 
       if (error) {
         throw error;
@@ -74,7 +88,8 @@ export function createProductsHandler({
           text_color: p.text_color,
           is_free: Boolean(p.is_free ?? p.price_paise === 0),
           sort_order: p.sort_order,
-          has_file: files.length > 0
+          has_file: files.length > 0,
+          thumbnail_url: buildPublicThumbnailUrl(p.thumbnail_path, env.supabaseUrl)
         };
       });
 

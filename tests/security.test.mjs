@@ -47,7 +47,13 @@ import { getEnv } from "../api/_lib/env.js";
 import { hashToken } from "../api/_lib/entitlements.js";
 import { verifyTurnstileToken } from "../api/_lib/turnstile.js";
 import { requireAdminSession } from "../api/_lib/supabase.js";
-import { hexColorSchema, validateUploadMetadata, detectMagicBytes } from "../api/_lib/validation.js";
+import {
+  detectImageMagicBytes,
+  detectMagicBytes,
+  hexColorSchema,
+  validateThumbnailMetadata,
+  validateUploadMetadata
+} from "../api/_lib/validation.js";
 import {
   __resetTransporterCacheForTests,
   escapeHtml,
@@ -427,12 +433,12 @@ function createMockSupabase({ nowMs = () => Date.now() } = {}) {
     db,
     from: queryBuilder,
     storage: {
-      from() {
+      from(bucket = "product-files") {
         return {
           async createSignedUrl(storagePath, _expiresIn, opts = {}) {
             return {
               data: {
-                signedUrl: `https://iqoixboqgjsesjzuojlf.supabase.co/storage/v1/object/sign/product-files/${storagePath}?download=${encodeURIComponent(opts.download || "")}`
+                signedUrl: `https://iqoixboqgjsesjzuojlf.supabase.co/storage/v1/object/sign/${bucket}/${storagePath}?download=${encodeURIComponent(opts.download || "")}`
               },
               error: null
             };
@@ -440,7 +446,7 @@ function createMockSupabase({ nowMs = () => Date.now() } = {}) {
           async createSignedUploadUrl(storagePath) {
             return {
               data: {
-                signedUrl: `https://iqoixboqgjsesjzuojlf.supabase.co/storage/v1/object/upload/sign/product-files/${storagePath}`,
+                signedUrl: `https://iqoixboqgjsesjzuojlf.supabase.co/storage/v1/object/upload/sign/${bucket}/${storagePath}`,
                 token: "upload-token-123"
               },
               error: null
@@ -4084,4 +4090,265 @@ test("Admin gate handles quoted/display-name owner emails, Google App Password s
   );
   assert.equal(spacedVerifyRes.statusCode, 200);
   assert.ok(spacedVerifyRes.getHeader("set-cookie"));
+});
+
+test("Admin custom thumbnail upload validates image magic bytes, updates product-covers cleanly, exposes public thumbnail_url, and maintains 1:1 storefront card invariants", async () => {
+  resetTestEnv();
+  __resetMemoryRateLimitForTests();
+
+  // 1. Metadata & magic-byte validation blocks SVG/HTML/EXE/oversized uploads and accepts JPG/PNG/WebP
+  assert.equal(
+    validateThumbnailMetadata({
+      filename: "cover.svg",
+      mimeType: "image/svg+xml",
+      sizeBytes: 1024
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateThumbnailMetadata({
+      filename: "huge.png",
+      mimeType: "image/png",
+      sizeBytes: 6 * 1024 * 1024
+    }).valid,
+    false
+  );
+  assert.equal(
+    validateThumbnailMetadata({
+      filename: "cover.jpeg",
+      mimeType: "image/jpeg",
+      sizeBytes: 2048
+    }).ext,
+    ".jpg"
+  );
+
+  assert.equal(detectImageMagicBytes(Buffer.from("<svg onload=alert(1)>")), null);
+  assert.equal(detectImageMagicBytes(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10])), "jpg");
+  assert.equal(
+    detectImageMagicBytes(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00])),
+    "png"
+  );
+  assert.equal(
+    detectImageMagicBytes(
+      Buffer.from([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+    ),
+    "webp"
+  );
+
+  // 2. prepare-thumbnail -> finalize-thumbnail validates stream magic bytes and deletes invalid objects
+  const mockDb = createMockSupabase();
+  let streamKind = "evil";
+  const adminHandler = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
+    authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } }),
+    fetchSignedStream: async () => {
+      if (streamKind === "evil") {
+        return Readable.from([Buffer.from("<html><script>alert(1)</script></html>")]);
+      }
+      if (streamKind === "png") {
+        return Readable.from([
+          Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d])
+        ]);
+      }
+      return Readable.from([
+        Buffer.from([0x52, 0x49, 0x46, 0x46, 0x24, 0x00, 0x00, 0x00, 0x57, 0x45, 0x42, 0x50])
+      ]);
+    }
+  });
+
+  const prodId = "22222222-2222-4222-8222-222222222222";
+  const prepRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=prepare-thumbnail",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: {
+        product_id: prodId,
+        original_name: "cover.png",
+        mime_type: "image/png",
+        size_bytes: 2048
+      }
+    }),
+    prepRes
+  );
+  assert.equal(prepRes.statusCode, 200);
+  const prepData = prepRes.json();
+  assert.match(prepData.storage_path, /^[0-9a-f-]{36}\.png$/);
+  assert.ok(prepData.signed_url.includes("/product-covers/"));
+
+  // Disguised HTML fails finalize-thumbnail & gets deleted from product-covers
+  const badFinalize = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=finalize-thumbnail",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: {
+        product_id: prodId,
+        storage_path: prepData.storage_path,
+        original_name: "cover.png",
+        mime_type: "image/png",
+        size_bytes: 2048
+      }
+    }),
+    badFinalize
+  );
+  assert.equal(badFinalize.statusCode, 400);
+  assert.ok(mockDb.db.removedStoragePaths.includes(prepData.storage_path));
+
+  // Valid PNG succeeds & saves thumbnail_path
+  streamKind = "png";
+  const firstThumbPath = "11111111-1111-4111-8111-111111111112.png";
+  const okFinalize1 = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=finalize-thumbnail",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: {
+        product_id: prodId,
+        storage_path: firstThumbPath,
+        original_name: "cover.png",
+        mime_type: "image/png",
+        size_bytes: 2048
+      }
+    }),
+    okFinalize1
+  );
+  assert.equal(okFinalize1.statusCode, 200);
+  assert.equal(okFinalize1.json().thumbnail_path, firstThumbPath);
+  assert.equal(
+    okFinalize1.json().thumbnail_url,
+    `https://iqoixboqgjsesjzuojlf.supabase.co/storage/v1/object/public/product-covers/${firstThumbPath}`
+  );
+
+  // Replacing with WebP removes previous thumbnail from product-covers
+  streamKind = "webp";
+  const secondThumbPath = "11111111-1111-4111-8111-111111111113.webp";
+  const okFinalize2 = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=finalize-thumbnail",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: {
+        product_id: prodId,
+        storage_path: secondThumbPath,
+        original_name: "cover.webp",
+        mime_type: "image/webp",
+        size_bytes: 4096
+      }
+    }),
+    okFinalize2
+  );
+  assert.equal(okFinalize2.statusCode, 200);
+  assert.ok(mockDb.db.removedStoragePaths.includes(firstThumbPath));
+
+  // 3. Public /api/products exposes thumbnail_url cleanly (never thumbnail_path)
+  const pubRes = makeRes();
+  await createProductsHandler({ getSupabase: () => mockDb })(makeReq({ method: "GET" }), pubRes);
+  assert.equal(pubRes.statusCode, 200);
+  const pubProducts = pubRes.json().products;
+  const paidPub = pubProducts.find((p) => p.id === prodId);
+  const freePub = pubProducts.find((p) => p.id === "11111111-1111-4111-8111-111111111111");
+  assert.equal(
+    paidPub.thumbnail_url,
+    `https://iqoixboqgjsesjzuojlf.supabase.co/storage/v1/object/public/product-covers/${secondThumbPath}`
+  );
+  assert.equal(freePub.thumbnail_url, null);
+  assert.equal("thumbnail_path" in paidPub, false);
+
+  // 4. remove-thumbnail clears thumbnail_path and cleans up storage
+  const removeRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=remove-thumbnail",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { product_id: prodId }
+    }),
+    removeRes
+  );
+  assert.equal(removeRes.statusCode, 200);
+  assert.ok(mockDb.db.removedStoragePaths.includes(secondThumbPath));
+  assert.equal(mockDb.db.products.find((p) => p.id === prodId).thumbnail_path, null);
+
+  // 5. Missing-column fallback keeps /api/products working cleanly if migration hasn't run yet
+  const fallbackDb = {
+    from() {
+      let attempt = 0;
+      const chain = {
+        select(cols) {
+          if (String(cols).includes("thumbnail_path")) {
+            attempt = 1;
+          } else {
+            attempt = 2;
+          }
+          return chain;
+        },
+        eq() {
+          return chain;
+        },
+        order() {
+          return chain;
+        },
+        then(resolve) {
+          if (attempt === 1) {
+            return resolve({
+              data: null,
+              error: { code: "42703", message: "column products.thumbnail_path does not exist" }
+            });
+          }
+          return resolve({
+            data: mockDb.db.products.filter((p) => p.status === "published"),
+            error: null
+          });
+        }
+      };
+      return chain;
+    }
+  };
+  const fallbackRes = makeRes();
+  await createProductsHandler({ getSupabase: () => fallbackDb })(
+    makeReq({ method: "GET" }),
+    fallbackRes
+  );
+  assert.equal(fallbackRes.statusCode, 200);
+  assert.equal(fallbackRes.json().products.length, 2);
+
+  // 6. Storefront CSS, JS, Admin UI, vercel.json CSP, and Migration SQL structural invariants
+  const root = process.cwd();
+  const mainCss = fs.readFileSync(path.join(root, "public/assets/main.css"), "utf8");
+  assert.match(mainCss, /\.plinth\.card-thumb\{[^}]*aspect-ratio:1\/1;overflow:hidden/);
+  assert.match(mainCss, /\.plinth\.card-thumb\.has-image\{background:transparent;display:block\}/);
+  assert.match(mainCss, /\.card-thumb-img\{display:block;width:100%;height:100%;object-fit:cover;object-position:center\}/);
+
+  const storeJs = fs.readFileSync(path.join(root, "public/assets/store.js"), "utf8");
+  assert.match(storeJs, /PRODUCT_THUMBNAIL_IMAGES/);
+  assert.match(storeJs, /appendFallbackBookCover/);
+  assert.match(storeJs, /img\.loading\s*=/);
+
+  const adminHtml = fs.readFileSync(path.join(root, "admin/index.html"), "utf8");
+  assert.match(adminHtml, /id="prod-thumbnail"/);
+  assert.match(adminHtml, /id="preview-thumb-img"/);
+  assert.match(adminHtml, /id="remove-thumbnail-btn"/);
+
+  const vercelCfg = JSON.parse(fs.readFileSync(path.join(root, "vercel.json"), "utf8"));
+  const rootCsp = vercelCfg.headers
+    .find((h) => h.source === "/(.*)")
+    .headers.find((h) => h.key === "Content-Security-Policy").value;
+  const adminCsp = vercelCfg.headers
+    .find((h) => h.source === "/admin(.*)")
+    .headers.find((h) => h.key === "Content-Security-Policy").value;
+  assert.ok(/img-src[^;]*https:\/\/iqoixboqgjsesjzuojlf\.supabase\.co/.test(rootCsp));
+  assert.ok(/img-src[^;]*https:\/\/iqoixboqgjsesjzuojlf\.supabase\.co/.test(adminCsp));
+
+  const thumbSql = fs.readFileSync(
+    path.join(root, "supabase/migrations/202612300001_product_thumbnails.sql"),
+    "utf8"
+  );
+  assert.match(thumbSql, /add column if not exists thumbnail_path text/i);
+  assert.match(thumbSql, /'product-covers'/);
+  assert.match(thumbSql, /is_admin_aal2\(\)/);
 });

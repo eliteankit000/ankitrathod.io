@@ -114,6 +114,10 @@ export const adminProductInputSchema = z.object({
   sort_order: z.number().int().min(0).max(100_000).default(0)
 });
 
+export const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
+export const THUMBNAIL_UUID_PATH_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(jpg|png|webp)$/;
+
 const ALLOWED_FILE_SPECS = {
   pdf: {
     ext: ".pdf",
@@ -122,6 +126,24 @@ const ALLOWED_FILE_SPECS = {
   zip: {
     ext: ".zip",
     mimes: new Set(["application/zip", "application/x-zip-compressed"])
+  }
+};
+
+const ALLOWED_IMAGE_SPECS = {
+  jpg: {
+    ext: ".jpg",
+    canonicalMime: "image/jpeg",
+    mimes: new Set(["image/jpeg", "image/jpg"])
+  },
+  png: {
+    ext: ".png",
+    canonicalMime: "image/png",
+    mimes: new Set(["image/png"])
+  },
+  webp: {
+    ext: ".webp",
+    canonicalMime: "image/webp",
+    mimes: new Set(["image/webp"])
   }
 };
 
@@ -157,6 +179,45 @@ export function validateUploadMetadata({ filename, mimeType, sizeBytes, maxBytes
   return { valid: true, kind, ext: ALLOWED_FILE_SPECS[kind].ext };
 }
 
+export function validateThumbnailMetadata({
+  filename,
+  mimeType,
+  sizeBytes,
+  maxBytes = MAX_THUMBNAIL_BYTES
+}) {
+  const cleanName = String(filename || "").trim();
+  const lowerName = cleanName.toLowerCase();
+  const cleanMime = String(mimeType || "").trim().toLowerCase();
+  const numericSize = Number(sizeBytes);
+
+  if (!cleanName || cleanName.length > 255) {
+    return { valid: false, error: "Invalid thumbnail file name." };
+  }
+  if (!Number.isInteger(numericSize) || numericSize <= 0) {
+    return { valid: false, error: "Thumbnail image cannot be empty." };
+  }
+  if (numericSize > maxBytes) {
+    const maxMb = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+    return { valid: false, error: `Thumbnail image exceeds the ${maxMb} MB maximum size limit.` };
+  }
+
+  let kind = null;
+  if (lowerName.endsWith(".jpg") || lowerName.endsWith(".jpeg")) kind = "jpg";
+  else if (lowerName.endsWith(".png")) kind = "png";
+  else if (lowerName.endsWith(".webp")) kind = "webp";
+
+  if (!kind) {
+    return { valid: false, error: "Only .jpg, .jpeg, .png, and .webp images are allowed." };
+  }
+
+  const spec = ALLOWED_IMAGE_SPECS[kind];
+  if (!spec.mimes.has(cleanMime)) {
+    return { valid: false, error: `Invalid image MIME type for .${kind} thumbnail.` };
+  }
+
+  return { valid: true, kind, ext: spec.ext, canonicalMime: spec.canonicalMime };
+}
+
 /**
  * Verifies real magic bytes of an uploaded buffer/Uint8Array:
  * - PDF starts with "%PDF-" (25 50 44 46 2D)
@@ -190,6 +251,61 @@ export function detectMagicBytes(bytes) {
   }
 
   return null;
+}
+
+/**
+ * Verifies real magic bytes of an uploaded image buffer/Uint8Array:
+ * - JPEG: FF D8 FF
+ * - PNG:  89 50 4E 47 0D 0A 1A 0A
+ * - WebP: "RIFF" (52 49 46 46) + "WEBP" (57 45 42 50) at byte 8
+ */
+export function detectImageMagicBytes(bytes) {
+  const buf = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || []);
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "jpg";
+  }
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "png";
+  }
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "webp";
+  }
+  return null;
+}
+
+export function isMissingThumbnailColumnError(err) {
+  const code = String(err?.code || "");
+  const msg = String(err?.message || "");
+  return (code === "PGRST204" || code === "42703") && /thumbnail_path/i.test(msg);
+}
+
+export function buildPublicThumbnailUrl(thumbnailPath, supabaseUrl) {
+  const cleanPath = String(thumbnailPath || "").trim();
+  const cleanOrigin = String(supabaseUrl || "").trim().replace(/\/+$/, "");
+  if (!cleanOrigin || !THUMBNAIL_UUID_PATH_RE.test(cleanPath)) {
+    return null;
+  }
+  return `${cleanOrigin}/storage/v1/object/public/product-covers/${encodeURIComponent(cleanPath)}`;
 }
 
 export function formatZodError(zodError) {

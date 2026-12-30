@@ -38,6 +38,7 @@ th{font-size:11px;font-weight:600;letter-spacing:.14em;text-transform:uppercase;
 .products-layout{display:grid;grid-template-columns:1.5fr .9fr;gap:24px;align-items:start}
 .preview-pane{position:sticky;top:96px}
 .preview-card{max-width:340px;margin:0 auto;width:100%}
+.thumb-meta-row{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
 .mt-24{margin-top:24px}
 
 @media(max-width:1024px){

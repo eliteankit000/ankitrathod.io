@@ -82,6 +82,24 @@
     return contrastRatio(bgHex, light) >= contrastRatio(bgHex, dark) ? light : dark;
   }
 
+  let activeSavedThumbnailUrl = null;
+  let pendingThumbnailObjectUrl = null;
+
+  function revokePendingThumbnailUrl() {
+    if (pendingThumbnailObjectUrl) {
+      URL.revokeObjectURL(pendingThumbnailObjectUrl);
+      pendingThumbnailObjectUrl = null;
+    }
+  }
+
+  function setSavedThumbnailUrl(url) {
+    activeSavedThumbnailUrl = url || null;
+  }
+
+  function getSavedThumbnailUrl() {
+    return activeSavedThumbnailUrl;
+  }
+
   function updateLivePreview() {
     const name = $("#prod-name").value.trim() || "Untitled Playbook";
     const category = $("#prod-category").value.trim() || "Business playbook";
@@ -110,7 +128,33 @@
     const ratio = contrastRatio(bgHex, textHex);
     $("#contrast-badge").textContent = `Contrast ${ratio.toFixed(1)}:1 (${ratio >= 4.5 ? "WCAG AA Pass" : "Low contrast"})`;
 
+    const thumbBox = $("#preview-thumb-box");
+    const thumbImg = $("#preview-thumb-img");
     const book = $("#preview-book");
+    const selectedFile = $("#prod-thumbnail")?.files?.[0] || null;
+
+    revokePendingThumbnailUrl();
+    let previewImgUrl = activeSavedThumbnailUrl;
+    if (selectedFile) {
+      pendingThumbnailObjectUrl = URL.createObjectURL(selectedFile);
+      previewImgUrl = pendingThumbnailObjectUrl;
+    }
+
+    if (thumbBox && thumbImg) {
+      if (previewImgUrl) {
+        thumbImg.src = previewImgUrl;
+        thumbImg.alt = name;
+        thumbImg.hidden = false;
+        thumbBox.classList.add("has-image");
+        if (book) book.hidden = true;
+      } else {
+        thumbImg.removeAttribute("src");
+        thumbImg.hidden = true;
+        thumbBox.classList.remove("has-image");
+        if (book) book.hidden = false;
+      }
+    }
+
     book.style.setProperty("--c", bgHex);
     book.style.setProperty("--t", textHex);
     $("#preview-cover-label").textContent = label;
@@ -156,6 +200,14 @@
     $("#prod-status").value = "draft";
     $("#product-form-heading").textContent = "Create Product";
     $("#current-file-info").textContent = "";
+    if ($("#prod-thumbnail")) $("#prod-thumbnail").value = "";
+    setSavedThumbnailUrl(null);
+    if ($("#current-thumbnail-info")) {
+      $("#current-thumbnail-info").textContent = "Using generated book cover fallback.";
+    }
+    if ($("#remove-thumbnail-btn")) {
+      $("#remove-thumbnail-btn").hidden = true;
+    }
     setStatus("#product-form-status", "", false);
     updateLivePreview();
   }
@@ -176,15 +228,85 @@
     $("#prod-text-hex").value = prod.text_color;
     $("#prod-status").value = prod.status;
     $("#prod-file").value = "";
+    if ($("#prod-thumbnail")) $("#prod-thumbnail").value = "";
 
     const fileRow = Array.isArray(prod.product_files) ? prod.product_files[0] : prod.product_files;
     $("#current-file-info").textContent = fileRow
       ? `Attached: ${fileRow.original_name} (${formatBytes(fileRow.size_bytes)})`
       : "No file attached yet.";
+
+    setSavedThumbnailUrl(prod.thumbnail_url || null);
+    if ($("#current-thumbnail-info")) {
+      $("#current-thumbnail-info").textContent = prod.thumbnail_url
+        ? "Custom thumbnail attached."
+        : "Using generated book cover fallback.";
+    }
+    if ($("#remove-thumbnail-btn")) {
+      $("#remove-thumbnail-btn").hidden = !prod.thumbnail_url;
+    }
+
     $("#product-form-heading").textContent = `Edit: ${prod.name}`;
     setStatus("#product-form-status", "", false);
     updateLivePreview();
     window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  async function validateThumbnailClientSide(file, maxMb = 5) {
+    const maxBytes = maxMb * 1024 * 1024;
+    const lower = file.name.toLowerCase();
+    const isJpg = lower.endsWith(".jpg") || lower.endsWith(".jpeg");
+    const isPng = lower.endsWith(".png");
+    const isWebp = lower.endsWith(".webp");
+
+    if (!isJpg && !isPng && !isWebp) {
+      throw new Error("Thumbnail must be a .jpg, .png, or .webp image.");
+    }
+    if (file.size <= 0 || file.size > maxBytes) {
+      throw new Error(`Thumbnail must be between 1 byte and ${maxMb} MB.`);
+    }
+
+    const allowedMimes = isJpg
+      ? ["image/jpeg", "image/jpg"]
+      : isPng
+      ? ["image/png"]
+      : ["image/webp"];
+    const fallbackMime = isJpg ? "image/jpeg" : isPng ? "image/png" : "image/webp";
+    const mime = (file.type || fallbackMime).toLowerCase();
+    if (!allowedMimes.includes(mime)) {
+      throw new Error(`Invalid thumbnail MIME type (${mime}).`);
+    }
+
+    const headBuf = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+    const matchesJpg =
+      isJpg && headBuf.length >= 3 && headBuf[0] === 0xff && headBuf[1] === 0xd8 && headBuf[2] === 0xff;
+    const matchesPng =
+      isPng &&
+      headBuf.length >= 8 &&
+      headBuf[0] === 0x89 &&
+      headBuf[1] === 0x50 &&
+      headBuf[2] === 0x4e &&
+      headBuf[3] === 0x47 &&
+      headBuf[4] === 0x0d &&
+      headBuf[5] === 0x0a &&
+      headBuf[6] === 0x1a &&
+      headBuf[7] === 0x0a;
+    const matchesWebp =
+      isWebp &&
+      headBuf.length >= 12 &&
+      headBuf[0] === 0x52 &&
+      headBuf[1] === 0x49 &&
+      headBuf[2] === 0x46 &&
+      headBuf[3] === 0x46 &&
+      headBuf[8] === 0x57 &&
+      headBuf[9] === 0x45 &&
+      headBuf[10] === 0x42 &&
+      headBuf[11] === 0x50;
+
+    if (!matchesJpg && !matchesPng && !matchesWebp) {
+      throw new Error("Thumbnail file signature does not match a valid JPG, PNG, or WebP image.");
+    }
+
+    return fallbackMime;
   }
 
   async function validateFileClientSide(file, maxUploadMb = 100) {
@@ -430,11 +552,14 @@
     formatInr,
     formatBytes,
     slugify,
+    setSavedThumbnailUrl,
+    getSavedThumbnailUrl,
     updateLivePreview,
     initSwatches,
     resetProductForm,
     populateProductForm,
     validateFileClientSide,
+    validateThumbnailClientSide,
     loadDashboard,
     loadOrders,
     loadSubscribers,
