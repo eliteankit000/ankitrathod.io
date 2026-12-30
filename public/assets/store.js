@@ -550,9 +550,10 @@
       buy.append(el("p", "price", "Free"), btn);
     } else {
       const priceStr = formatInr(product.price_paise);
-      const btn = el("button", "btn", "Buy now");
+      const btnLabel = window.BuyButtonConfig?.resolveBuyButtonLabel(product) || "☕ Buy me a coffee";
+      const btn = el("button", "btn", btnLabel);
       btn.type = "button";
-      btn.setAttribute("aria-label", `Buy ${product.name} for ${priceStr}`);
+      btn.setAttribute("aria-label", `${btnLabel} — ${product.name} (${priceStr})`);
       btn.addEventListener("click", () => {
         window.StoreAnalytics?.trackSelectItem(product, {
           id: "idea_packs_grid",
@@ -871,10 +872,13 @@
       }
       if (notify) notify.hidden = true;
     } else {
-      if (price) price.textContent = formatInr(product.price_paise);
+      const priceStr = formatInr(product.price_paise);
+      const btnLabel = window.BuyButtonConfig?.resolveBuyButtonLabel(product) || "☕ Buy me a coffee";
+      if (price) price.textContent = priceStr;
       if (cta) {
         cta.hidden = false;
-        cta.textContent = "Buy now";
+        cta.textContent = btnLabel;
+        cta.setAttribute("aria-label", `${btnLabel} — ${product.name} (${priceStr})`);
       }
       if (notify) notify.hidden = true;
     }

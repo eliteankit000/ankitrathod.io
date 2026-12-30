@@ -164,9 +164,118 @@
     $("#preview-desc").textContent = desc;
     $("#preview-price").textContent = priceInr <= 0 ? "Free" : formatInr(Math.round(priceInr * 100));
 
+    const previewBuyBtn = $("#preview-buy-btn");
+    if (previewBuyBtn) {
+      const cfg = getBuyConfig();
+      const selectedType = $("#prod-buy-type")?.value || cfg.DEFAULT_BUY_BUTTON_TYPE;
+      const customText = $("#prod-buy-custom")?.value || "";
+      previewBuyBtn.textContent = cfg.resolveBuyButtonLabel(selectedType, customText);
+    }
+
     $$("#color-swatches .swatch").forEach((sw) => {
       sw.setAttribute("aria-pressed", String(sw.dataset.hex === bgHex));
     });
+  }
+
+  function getBuyConfig() {
+    if (window.BuyButtonConfig) {
+      return window.BuyButtonConfig;
+    }
+    return {
+      DEFAULT_BUY_BUTTON_TYPE: "coffee",
+      CUSTOM_BUY_BUTTON_MIN_LEN: 2,
+      CUSTOM_BUY_BUTTON_MAX_LEN: 30,
+      BUY_BUTTON_OPTIONS: [
+        { type: "coffee", label: "☕ Buy me a coffee", isCustom: false }
+      ],
+      normalizeCustomBuyText: (raw) => String(raw || "").trim(),
+      getCharLength: (val) => Array.from(String(val || "")).length,
+      getBuyButtonOption: () => ({ type: "coffee", label: "☕ Buy me a coffee", isCustom: false }),
+      validateBuyButtonSelection: () => ({ valid: true, buyButtonType: "coffee", buyButtonCustomText: null }),
+      resolveBuyButtonLabel: () => "☕ Buy me a coffee"
+    };
+  }
+
+  function updateCustomBuyCounter() {
+    const input = $("#prod-buy-custom");
+    const counter = $("#prod-buy-custom-count");
+    if (!input || !counter) return;
+    const cfg = getBuyConfig();
+    const normalized = cfg.normalizeCustomBuyText(input.value);
+    const len = cfg.getCharLength(normalized);
+    counter.textContent = `${len}/${cfg.CUSTOM_BUY_BUTTON_MAX_LEN}`;
+    const badLen = len > 0 && (len < cfg.CUSTOM_BUY_BUTTON_MIN_LEN || len > cfg.CUSTOM_BUY_BUTTON_MAX_LEN);
+    counter.classList.toggle("err", badLen);
+    input.setAttribute("aria-invalid", String(badLen));
+  }
+
+  function selectBuyButtonType(type, customText) {
+    initBuyButtonSelector(false);
+    const cfg = getBuyConfig();
+    const option = cfg.getBuyButtonOption(type);
+    const hidden = $("#prod-buy-type");
+    const customWrap = $("#prod-buy-custom-wrap");
+    const customInput = $("#prod-buy-custom");
+    if (hidden) hidden.value = option.type;
+
+    $$("#buy-button-selector .buy-style-btn").forEach((btn) => {
+      btn.setAttribute("aria-pressed", String(btn.dataset.buyType === option.type));
+    });
+
+    if (customWrap) {
+      customWrap.hidden = !option.isCustom;
+    }
+    if (customInput) {
+      if (customText !== undefined) {
+        customInput.value = String(customText || "");
+      }
+      customInput.required = Boolean(option.isCustom);
+      if (!option.isCustom) {
+        customInput.setAttribute("aria-invalid", "false");
+      }
+    }
+    updateCustomBuyCounter();
+    updateLivePreview();
+  }
+
+  function initBuyButtonSelector(force = true) {
+    const container = $("#buy-button-selector");
+    if (!container) return;
+    if (!force && container.childElementCount > 0) return;
+
+    const cfg = getBuyConfig();
+    const activeType = $("#prod-buy-type")?.value || cfg.DEFAULT_BUY_BUTTON_TYPE;
+    container.textContent = "";
+    cfg.BUY_BUTTON_OPTIONS.forEach((opt) => {
+      const btn = el("button", "btn buy-style-btn", opt.label);
+      btn.type = "button";
+      btn.dataset.buyType = opt.type;
+      btn.setAttribute("aria-pressed", String(opt.type === activeType));
+      btn.addEventListener("click", () => {
+        selectBuyButtonType(opt.type);
+        if (opt.isCustom) {
+          $("#prod-buy-custom")?.focus();
+        }
+      });
+      container.append(btn);
+    });
+
+    const customInput = $("#prod-buy-custom");
+    if (customInput && !customInput.dataset.wired) {
+      customInput.dataset.wired = "1";
+      customInput.addEventListener("input", () => {
+        updateCustomBuyCounter();
+        updateLivePreview();
+      });
+    }
+    updateCustomBuyCounter();
+  }
+
+  function validateBuyButtonClientSide() {
+    const cfg = getBuyConfig();
+    const rawType = $("#prod-buy-type")?.value || cfg.DEFAULT_BUY_BUTTON_TYPE;
+    const rawCustom = $("#prod-buy-custom")?.value || "";
+    return cfg.validateBuyButtonSelection(rawType, rawCustom);
   }
 
   function initSwatches() {
@@ -209,7 +318,7 @@
       $("#remove-thumbnail-btn").hidden = true;
     }
     setStatus("#product-form-status", "", false);
-    updateLivePreview();
+    selectBuyButtonType(getBuyConfig().DEFAULT_BUY_BUTTON_TYPE, "");
   }
 
   function populateProductForm(prod) {
@@ -247,7 +356,10 @@
 
     $("#product-form-heading").textContent = `Edit: ${prod.name}`;
     setStatus("#product-form-status", "", false);
-    updateLivePreview();
+    selectBuyButtonType(
+      prod.buy_button_type || getBuyConfig().DEFAULT_BUY_BUTTON_TYPE,
+      prod.buy_button_custom_text || ""
+    );
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
@@ -556,6 +668,9 @@
     getSavedThumbnailUrl,
     updateLivePreview,
     initSwatches,
+    initBuyButtonSelector,
+    selectBuyButtonType,
+    validateBuyButtonClientSide,
     resetProductForm,
     populateProductForm,
     validateFileClientSide,

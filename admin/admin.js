@@ -14,6 +14,8 @@
     getSavedThumbnailUrl,
     updateLivePreview,
     initSwatches,
+    initBuyButtonSelector,
+    validateBuyButtonClientSide,
     resetProductForm,
     populateProductForm,
     validateFileClientSide,
@@ -302,6 +304,17 @@
       return;
     }
 
+    const buyBtnCheck = validateBuyButtonClientSide();
+    if (!buyBtnCheck.valid) {
+      setStatus("#product-form-status", buyBtnCheck.error, true);
+      if ($("#prod-buy-type")?.value === "custom") {
+        $("#prod-buy-custom")?.setAttribute("aria-invalid", "true");
+        $("#prod-buy-custom")?.focus();
+      }
+      return;
+    }
+    $("#prod-buy-custom")?.setAttribute("aria-invalid", "false");
+
     const saveBtn = $("#save-product-btn");
     saveBtn.disabled = true;
 
@@ -330,7 +343,7 @@
       }
 
       setStatus("#product-form-status", "Saving product metadata…", false);
-      const record = {
+      const savePayload = {
         name,
         slug,
         category,
@@ -341,27 +354,19 @@
         color,
         text_color: textColor,
         status,
-        sort_order: Number.isFinite(sortOrder) ? sortOrder : 0
+        sort_order: Number.isFinite(sortOrder) ? sortOrder : 0,
+        buy_button_type: buyBtnCheck.buyButtonType,
+        buy_button_custom_text: buyBtnCheck.buyButtonCustomText,
+        has_pending_file: Boolean(file)
       };
-
-      if (existing?.status === "archived" && status !== "archived") {
-        record.archived_at = null;
+      if (id) {
+        savePayload.id = id;
       }
 
-      let productId = id;
-      if (id) {
-        const { error } = await supabaseClient.from("products").update(record).eq("id", id);
-        if (error) throw error;
-        await writeClientAudit("update_product", "product", id, { slug, status });
-      } else {
-        const { data: inserted, error } = await supabaseClient
-          .from("products")
-          .insert(record)
-          .select("id")
-          .single();
-        if (error) throw error;
-        productId = inserted.id;
-        await writeClientAudit("create_product", "product", productId, { slug, status });
+      const savedRes = await apiAdmin("POST", "save-product", savePayload);
+      const productId = id || savedRes?.product?.id;
+      if (!productId) {
+        throw new Error("Server did not return a saved product ID.");
       }
 
       if (file) {
@@ -424,7 +429,9 @@
       resetProductForm(currentProducts.length);
       setStatus("#product-form-status", "Product saved successfully.", false);
     } catch (err) {
-      setStatus("#product-form-status", err.message || "Failed to save product.", true);
+      if (!err?.handled) {
+        setStatus("#product-form-status", err.message || "Failed to save product.", true);
+      }
     } finally {
       saveBtn.disabled = false;
     }
@@ -470,10 +477,20 @@
     let { data, error } = await supabaseClient
       .from("products")
       .select(
-        "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, thumbnail_path, product_files(id, original_name, size_bytes)"
+        "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, thumbnail_path, buy_button_type, buy_button_custom_text, product_files(id, original_name, size_bytes)"
       )
       .order("sort_order", { ascending: true })
       .order("created_at", { ascending: true });
+
+    if (error && /buy_button_type|buy_button_custom_text/i.test(error.message || "")) {
+      ({ data, error } = await supabaseClient
+        .from("products")
+        .select(
+          "id, slug, name, category, description, label_text, price_paise, color, text_color, status, sort_order, thumbnail_path, product_files(id, original_name, size_bytes)"
+        )
+        .order("sort_order", { ascending: true })
+        .order("created_at", { ascending: true }));
+    }
 
     if (error && /thumbnail_path/i.test(error.message || "")) {
       ({ data, error } = await supabaseClient
@@ -794,6 +811,7 @@
       });
 
       initSwatches();
+      initBuyButtonSelector();
       updateLivePreview();
 
       $("#login-form").addEventListener("submit", handleLoginSubmit);

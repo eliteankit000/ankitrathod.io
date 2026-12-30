@@ -11,9 +11,10 @@
 <link rel="icon" type="image/png" sizes="16x16" href="/assets/favicon-16x16.png?v=3">
 <link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=3">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=Playfair+Display:ital,wght@0,400;0,500;0,600;1,400&display=swap">
-<link rel="stylesheet" href="/assets/main.css?v=7">
+<link rel="stylesheet" href="/assets/main.css?v=8">
 <link rel="stylesheet" href="/admin/admin.css">
 <script src="/vendor/supabase.js" defer></script>
+<script type="module" src="/assets/buy-buttons.js?v=1"></script>
 <script src="/admin/admin-helpers.js" defer></script>
 <script src="/admin/admin.js" defer></script>
 </head>
@@ -203,6 +204,19 @@
         <button id="remove-thumbnail-btn" class="btn ghost btn-sm" type="button" hidden>Remove Thumbnail</button>
        </div>
       </div>
+      <div class="field">
+       <span class="label" id="buy-style-label">Buy button style</span>
+       <input id="prod-buy-type" name="buy_button_type" type="hidden" value="coffee">
+       <div id="buy-button-selector" class="buy-style-grid" role="group" aria-labelledby="buy-style-label"></div>
+       <div id="prod-buy-custom-wrap" class="buy-custom-wrap" hidden>
+        <label class="label" for="prod-buy-custom">Custom button text (2&ndash;30 characters, plain text)</label>
+        <input id="prod-buy-custom" name="buy_button_custom_text" type="text" minlength="2" maxlength="30" placeholder="e.g. Grab this pack" autocomplete="off">
+        <div class="buy-custom-meta">
+         <span class="sm-note">Shown alongside the product price on the card and modal.</span>
+         <span id="prod-buy-custom-count" class="sm-note">0/30</span>
+        </div>
+       </div>
+      </div>
       <div class="modal-actions">
        <button id="save-product-btn" class="btn" type="submit">Save Product</button>
       </div>
@@ -231,7 +245,7 @@
        <p id="preview-desc">Practical business opportunities you can validate and launch with limited starting capital.</p>
        <div class="buy">
         <p class="price" id="preview-price">₹499</p>
-        <span class="btn">Buy now</span>
+        <span class="btn" id="preview-buy-btn">☕ Buy me a coffee</span>
        </div>
       </div>
      </article>

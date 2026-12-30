@@ -27,7 +27,7 @@ nav{display:flex;gap:28px;align-items:center}
 nav a,.nav-link{text-decoration:none;padding:10px 0;border-bottom:1px solid transparent;transition:border-color .25s ease,color .25s ease,opacity .25s ease;white-space:nowrap}
 nav a:hover,.nav-link:hover{border-color:var(--gold);opacity:.78}
 .menu{display:none;background:none;border:1px solid var(--line);min-height:44px;padding:0 16px;font:600 12px var(--sans);letter-spacing:.14em;text-transform:uppercase;color:var(--ink);cursor:pointer}
-.btn{display:inline-flex;align-items:center;justify-content:center;min-height:52px;padding:0 28px;border:1px solid var(--ink);background:var(--ink);color:var(--bg);font:600 12px var(--sans);letter-spacing:.16em;text-transform:uppercase;text-decoration:none;text-align:center;cursor:pointer;transition:background .25s,color .25s,border-color .25s}
+.btn{display:inline-flex;align-items:center;justify-content:center;min-height:52px;padding:12px 22px;max-width:100%;border:1px solid var(--ink);background:var(--ink);color:var(--bg);font:600 12px/1.35 var(--sans);letter-spacing:.16em;text-transform:uppercase;text-decoration:none;text-align:center;overflow-wrap:anywhere;cursor:pointer;transition:background .25s,color .25s,border-color .25s}
 .btn:hover{background:var(--gold);border-color:var(--gold);color:var(--ink)}
 .btn:disabled{opacity:.6;cursor:not-allowed}
 .btn.ghost{background:transparent;color:var(--ink)}

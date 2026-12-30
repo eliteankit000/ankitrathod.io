@@ -4,7 +4,14 @@ import { enforceHttpGuard, handleRouteError, sendJson } from "./_lib/http.js";
 import { createProductPageHandler } from "./_lib/product-page.js";
 import { enforceRateLimit } from "./_lib/ratelimit.js";
 import { getServiceSupabase } from "./_lib/supabase.js";
-import { buildPublicThumbnailUrl, isMissingThumbnailColumnError } from "./_lib/validation.js";
+import {
+  buildPublicThumbnailUrl,
+  isMissingOptionalProductColumnError
+} from "./_lib/validation.js";
+import {
+  DEFAULT_BUY_BUTTON_TYPE,
+  validateBuyButtonSelection
+} from "../public/assets/buy-buttons.js";
 
 function isHtmlViewRequest(req) {
   if (req.query?.view !== undefined) {
@@ -48,24 +55,25 @@ export function createProductsHandler({
 
       const env = getEnv();
       const supabase = getSupabase(env);
-      let { data: products, error } = await supabase
-        .from("products")
-        .select(
-          "id, slug, name, category, description, label_text, price_paise, currency, color, text_color, is_free, sort_order, thumbnail_path, product_files(id)"
-        )
-        .eq("status", "published")
-        .order("sort_order", { ascending: true })
-        .order("created_at", { ascending: true });
-
-      if (error && isMissingThumbnailColumnError(error)) {
-        ({ data: products, error } = await supabase
+      const baseColumns =
+        "id, slug, name, category, description, label_text, price_paise, currency, color, text_color, is_free, sort_order, product_files(id)";
+      const queryPublished = (cols) =>
+        supabase
           .from("products")
-          .select(
-            "id, slug, name, category, description, label_text, price_paise, currency, color, text_color, is_free, sort_order, product_files(id)"
-          )
+          .select(cols)
           .eq("status", "published")
           .order("sort_order", { ascending: true })
-          .order("created_at", { ascending: true }));
+          .order("created_at", { ascending: true });
+
+      let { data: products, error } = await queryPublished(
+        `${baseColumns}, thumbnail_path, buy_button_type, buy_button_custom_text`
+      );
+
+      if (error && isMissingOptionalProductColumnError(error)) {
+        ({ data: products, error } = await queryPublished(`${baseColumns}, thumbnail_path`));
+      }
+      if (error && isMissingOptionalProductColumnError(error)) {
+        ({ data: products, error } = await queryPublished(baseColumns));
       }
 
       if (error) {
@@ -75,6 +83,14 @@ export function createProductsHandler({
       // Return ONLY an explicit allowlist of public fields; never expose file metadata or paths.
       const safeProducts = (products || []).map((p) => {
         const files = Array.isArray(p.product_files) ? p.product_files : p.product_files ? [p.product_files] : [];
+        const btnCheck = validateBuyButtonSelection(
+          p.buy_button_type || DEFAULT_BUY_BUTTON_TYPE,
+          p.buy_button_custom_text
+        );
+        const safeBtn = btnCheck.valid
+          ? btnCheck
+          : { buyButtonType: DEFAULT_BUY_BUTTON_TYPE, buyButtonCustomText: null };
+
         return {
           id: p.id,
           slug: p.slug,
@@ -89,7 +105,9 @@ export function createProductsHandler({
           is_free: Boolean(p.is_free ?? p.price_paise === 0),
           sort_order: p.sort_order,
           has_file: files.length > 0,
-          thumbnail_url: buildPublicThumbnailUrl(p.thumbnail_path, env.supabaseUrl)
+          thumbnail_url: buildPublicThumbnailUrl(p.thumbnail_path, env.supabaseUrl),
+          buy_button_type: safeBtn.buyButtonType,
+          buy_button_custom_text: safeBtn.buyButtonCustomText
         };
       });
 

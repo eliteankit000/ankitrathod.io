@@ -55,6 +55,12 @@ import {
   validateUploadMetadata
 } from "../api/_lib/validation.js";
 import {
+  BUY_BUTTON_OPTIONS,
+  DEFAULT_BUY_BUTTON_TYPE,
+  resolveBuyButtonLabel,
+  validateBuyButtonSelection
+} from "../public/assets/buy-buttons.js";
+import {
   __resetTransporterCacheForTests,
   escapeHtml,
   sendAdminGateOtpEmail,
@@ -4351,4 +4357,298 @@ test("Admin custom thumbnail upload validates image magic bytes, updates product
   assert.match(thumbSql, /add column if not exists thumbnail_path text/i);
   assert.match(thumbSql, /'product-covers'/);
   assert.match(thumbSql, /is_admin_aal2\(\)/);
+});
+
+test("Configurable per-product buy button labels: shared config, server validation, admin save flow, fallback, and UI invariants", async () => {
+  resetTestEnv();
+
+  // 1. Shared single source of truth config validation & fallback
+  assert.equal(DEFAULT_BUY_BUTTON_TYPE, "coffee");
+  assert.deepEqual(
+    BUY_BUTTON_OPTIONS.map((o) => [o.type, o.label]),
+    [
+      ["toffee", "🍬 Buy me a toffee"],
+      ["coffee", "☕ Buy me a coffee"],
+      ["tea", "🍵 Buy me a tea"],
+      ["custom", "Custom text"]
+    ]
+  );
+
+  assert.deepEqual(validateBuyButtonSelection("toffee", "ignored"), {
+    valid: true,
+    buyButtonType: "toffee",
+    buyButtonCustomText: null
+  });
+  assert.deepEqual(validateBuyButtonSelection("custom", "  Grab\n  now! "), {
+    valid: true,
+    buyButtonType: "custom",
+    buyButtonCustomText: "Grab now!"
+  });
+  assert.equal(validateBuyButtonSelection("custom", "ab").valid, true);
+  assert.equal(validateBuyButtonSelection("custom", "x".repeat(30)).valid, true);
+  assert.equal(validateBuyButtonSelection("custom", "a").valid, false);
+  assert.equal(validateBuyButtonSelection("custom", "   ").valid, false);
+  assert.equal(validateBuyButtonSelection("custom", "x".repeat(31)).valid, false);
+  assert.equal(validateBuyButtonSelection("soda", "").valid, false);
+
+  assert.equal(resolveBuyButtonLabel({ buy_button_type: "toffee" }), "🍬 Buy me a toffee");
+  assert.equal(resolveBuyButtonLabel({ buy_button_type: "tea" }), "🍵 Buy me a tea");
+  assert.equal(resolveBuyButtonLabel({ buy_button_type: "coffee" }), "☕ Buy me a coffee");
+  assert.equal(resolveBuyButtonLabel({ buy_button_type: null }), "☕ Buy me a coffee");
+  assert.equal(resolveBuyButtonLabel({ buy_button_type: "invalid" }), "☕ Buy me a coffee");
+  assert.equal(
+    resolveBuyButtonLabel({ buy_button_type: "custom", buy_button_custom_text: "x" }),
+    "☕ Buy me a coffee"
+  );
+  assert.equal(
+    resolveBuyButtonLabel({ buy_button_type: "custom", buy_button_custom_text: "<script>Go</script>" }),
+    "<script>Go</script>"
+  );
+
+  // 2. Server-side admin save-product validation & persistence
+  const mockDb = createMockSupabase();
+  const adminHandler = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
+    authenticateAdmin: async () => ({ supabase: mockDb, user: { id: "admin-user-1" } })
+  });
+
+  const basePayload = {
+    name: "Tea Pack",
+    slug: "tea-pack",
+    category: "Guides",
+    label_text: "Business pack",
+    description: "Field tested business playbook.",
+    price_paise: 49900,
+    currency: "INR",
+    color: "#233F7A",
+    text_color: "#F7F5F0",
+    status: "draft",
+    sort_order: 30
+  };
+
+  // Reject invalid button type & bad custom lengths on server
+  for (const badBtn of [
+    { buy_button_type: "espresso", buy_button_custom_text: null },
+    { buy_button_type: "custom", buy_button_custom_text: "" },
+    { buy_button_type: "custom", buy_button_custom_text: "A" },
+    { buy_button_type: "custom", buy_button_custom_text: "x".repeat(31) }
+  ]) {
+    const res = makeRes();
+    await adminHandler(
+      makeReq({
+        method: "POST",
+        url: "/api/admin?action=save-product",
+        headers: { "content-type": "application/json", authorization: "Bearer test" },
+        body: { ...basePayload, ...badBtn }
+      }),
+      res
+    );
+    assert.equal(res.statusCode, 400);
+  }
+
+  // Create products across toffee, tea, and custom & verify /api/products output
+  const createdIds = [];
+  for (const spec of [
+    { slug: "toffee-pack", buy_button_type: "toffee", buy_button_custom_text: null, status: "published" },
+    { slug: "tea-pack", buy_button_type: "tea", buy_button_custom_text: null, status: "published" },
+    {
+      slug: "custom-pack",
+      buy_button_type: "custom",
+      buy_button_custom_text: "<b>Get Playbook</b>",
+      status: "published"
+    }
+  ]) {
+    const createRes = makeRes();
+    await adminHandler(
+      makeReq({
+        method: "POST",
+        url: "/api/admin?action=save-product",
+        headers: { "content-type": "application/json", authorization: "Bearer test" },
+        body: {
+          ...basePayload,
+          ...spec,
+          has_pending_file: true
+        }
+      }),
+      createRes
+    );
+    assert.equal(createRes.statusCode, 201);
+    createdIds.push(createRes.json().product.id);
+  }
+
+  // Corrupt one existing product DB row to ensure /api/products normalizes invalid DB values safely
+  mockDb.db.products[1].buy_button_type = "corrupt_type";
+  mockDb.db.products[1].buy_button_custom_text = "leftover";
+
+  const pubRes = makeRes();
+  await createProductsHandler({ getSupabase: () => mockDb })(makeReq({ method: "GET" }), pubRes);
+  assert.equal(pubRes.statusCode, 200);
+  const pubProducts = pubRes.json().products;
+
+  const bySlug = new Map(pubProducts.map((p) => [p.slug, p]));
+  assert.equal(bySlug.get("low-budget-starter-pack").buy_button_type, "coffee");
+  assert.equal(bySlug.get("low-budget-starter-pack").buy_button_custom_text, null);
+  assert.equal(bySlug.get("the-productized-freelancer").buy_button_type, "coffee");
+  assert.equal(bySlug.get("toffee-pack").buy_button_type, "toffee");
+  assert.equal(bySlug.get("tea-pack").buy_button_type, "tea");
+  assert.equal(bySlug.get("custom-pack").buy_button_type, "custom");
+  assert.equal(bySlug.get("custom-pack").buy_button_custom_text, "<b>Get Playbook</b>");
+
+  // Switching edited product back from custom -> coffee clears buy_button_custom_text
+  const customId = createdIds[2];
+  const updRes = makeRes();
+  await adminHandler(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=save-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: {
+        ...basePayload,
+        id: customId,
+        slug: "custom-pack",
+        status: "published",
+        has_pending_file: true,
+        buy_button_type: "coffee",
+        buy_button_custom_text: "old custom leftover"
+      }
+    }),
+    updRes
+  );
+  assert.equal(updRes.statusCode, 200);
+  const updatedRow = mockDb.db.products.find((p) => p.id === customId);
+  assert.equal(updatedRow.buy_button_type, "coffee");
+  assert.equal(updatedRow.buy_button_custom_text, null);
+
+  // 3. Missing buy_button columns fallback keeps /api/products working and blocks non-coffee admin save cleanly
+  const preMigDb = {
+    from() {
+      const chain = {
+        _cols: "",
+        _single: false,
+        _insertItem: null,
+        select(cols) {
+          this._cols = String(cols || "");
+          return chain;
+        },
+        update() {
+          return chain;
+        },
+        insert(payload) {
+          this._insertItem = Array.isArray(payload) ? payload[0] : payload;
+          return chain;
+        },
+        eq() {
+          return chain;
+        },
+        order() {
+          return chain;
+        },
+        single() {
+          this._single = true;
+          return chain;
+        },
+        maybeSingle() {
+          this._single = true;
+          return chain;
+        },
+        then(resolve) {
+          if (this._cols && this._cols.includes("buy_button_type")) {
+            return resolve({
+              data: null,
+              error: { code: "42703", message: "column products.buy_button_type does not exist" }
+            });
+          }
+          if (this._insertItem) {
+            return resolve({
+              data: {
+                id: "55555555-5555-4555-8555-555555555555",
+                slug: this._insertItem.slug,
+                status: this._insertItem.status
+              },
+              error: null
+            });
+          }
+          const rows = mockDb.db.products
+            .filter((p) => p.status === "published")
+            .map(({ buy_button_type: _t, buy_button_custom_text: _c, ...rest }) => rest);
+          return resolve({
+            data: this._single ? rows[0] || null : rows,
+            error: null
+          });
+        }
+      };
+      return chain;
+    }
+  };
+
+  const preMigPubRes = makeRes();
+  await createProductsHandler({ getSupabase: () => preMigDb })(makeReq({ method: "GET" }), preMigPubRes);
+  assert.equal(preMigPubRes.statusCode, 200);
+  assert.ok(preMigPubRes.json().products.every((p) => p.buy_button_type === "coffee"));
+
+  const preMigAdmin = createAdminHandler({
+    verifyGate: async () => ({ ok: true, email: "owner@example.com" }),
+    authenticateAdmin: async () => ({ supabase: preMigDb, user: { id: "admin-user-1" } })
+  });
+  const preMigConflict = makeRes();
+  await preMigAdmin(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=save-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { ...basePayload, slug: "pre-mig-toffee", buy_button_type: "toffee", buy_button_custom_text: null }
+    }),
+    preMigConflict
+  );
+  assert.equal(preMigConflict.statusCode, 409);
+
+  const preMigDefaultOk = makeRes();
+  await preMigAdmin(
+    makeReq({
+      method: "POST",
+      url: "/api/admin?action=save-product",
+      headers: { "content-type": "application/json", authorization: "Bearer test" },
+      body: { ...basePayload, slug: "pre-mig-coffee", buy_button_type: "coffee", buy_button_custom_text: null }
+    }),
+    preMigDefaultOk
+  );
+  assert.equal(preMigDefaultOk.statusCode, 201);
+
+  // 4. Migration SQL, Admin UI, Storefront JS/CSS & CSP invariants
+  const root = process.cwd();
+  const btnSql = fs.readFileSync(
+    path.join(root, "supabase/migrations/202612300002_buy_button_labels.sql"),
+    "utf8"
+  );
+  assert.match(btnSql, /add column if not exists buy_button_type text not null default 'coffee'/i);
+  assert.match(btnSql, /add column if not exists buy_button_custom_text text/i);
+  assert.match(btnSql, /'toffee', 'coffee', 'tea', 'custom'/);
+  assert.match(btnSql, /char_length\(trim\(buy_button_custom_text\)\) between 2 and 30/i);
+
+  const adminHtml = fs.readFileSync(path.join(root, "admin/index.html"), "utf8");
+  assert.match(adminHtml, /<script type="module" src="\/assets\/buy-buttons\.js\?v=1"><\/script>/);
+  assert.match(adminHtml, /id="buy-button-selector"/);
+  assert.match(adminHtml, /id="prod-buy-type"/);
+  assert.match(adminHtml, /id="prod-buy-custom"/);
+  assert.match(adminHtml, /id="preview-buy-btn"/);
+  assert.doesNotMatch(adminHtml, /<select[^>]*buy_button_type/);
+
+  const adminHelpersJs = fs.readFileSync(path.join(root, "admin/admin-helpers.js"), "utf8");
+  assert.match(adminHelpersJs, /initBuyButtonSelector/);
+  assert.match(adminHelpersJs, /selectBuyButtonType/);
+  assert.match(adminHelpersJs, /previewBuyBtn\.textContent\s*=/);
+
+  const adminJs = fs.readFileSync(path.join(root, "admin/admin.js"), "utf8");
+  assert.match(adminJs, /apiAdmin\("POST", "save-product", savePayload\)/);
+
+  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  assert.match(indexHtml, /<script type="module" src="\/assets\/buy-buttons\.js\?v=1"><\/script>/);
+  assert.match(indexHtml, /id="product-modal-cta"[^>]*>☕ Buy me a coffee</);
+
+  const storeJs = fs.readFileSync(path.join(root, "public/assets/store.js"), "utf8");
+  assert.match(storeJs, /window\.BuyButtonConfig\?\.resolveBuyButtonLabel\(product\)/);
+  assert.doesNotMatch(storeJs, /Buy now/);
+
+  const mainCss = fs.readFileSync(path.join(root, "public/assets/main.css"), "utf8");
+  assert.match(mainCss, /\.btn\{[^}]*max-width:100%[^}]*overflow-wrap:anywhere/);
 });

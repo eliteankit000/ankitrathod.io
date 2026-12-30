@@ -1,4 +1,8 @@
 import { z } from "zod";
+import {
+  DEFAULT_BUY_BUTTON_TYPE,
+  validateBuyButtonSelection
+} from "../../public/assets/buy-buttons.js";
 
 export const uuidSchema = z.string().trim().uuid("Invalid identifier.");
 
@@ -101,18 +105,32 @@ export const restoreAccessSchema = z.object({
   turnstile_token: z.string().trim().min(1, "Complete the verification challenge.").max(4096)
 });
 
-export const adminProductInputSchema = z.object({
-  name: z.string().trim().min(1).max(140),
-  slug: slugSchema,
-  category: z.string().trim().min(1).max(80),
-  description: z.string().trim().min(1).max(1000),
-  label_text: z.string().trim().min(1).max(40).default("Business pack"),
-  price_paise: z.number().int().min(0).max(100_000_000),
-  color: hexColorSchema,
-  text_color: hexColorSchema,
-  status: z.enum(["draft", "published"]).default("draft"),
-  sort_order: z.number().int().min(0).max(100_000).default(0)
-});
+export const adminProductInputSchema = z
+  .object({
+    id: uuidSchema.optional(),
+    name: z.string().trim().min(1, "Product name is required.").max(140),
+    slug: slugSchema,
+    category: z.string().trim().min(1, "Category is required.").max(80),
+    description: z.string().trim().min(1, "Description is required.").max(1000),
+    label_text: z.string().trim().min(1, "Cover label is required.").max(40).default("Business pack"),
+    price_paise: z.number().int().min(0).max(100_000_000),
+    color: hexColorSchema,
+    text_color: hexColorSchema,
+    status: z.enum(["draft", "published", "archived"]).default("draft"),
+    sort_order: z.number().int().min(0).max(100_000).default(0),
+    buy_button_type: z.string().trim().min(1).max(32).default(DEFAULT_BUY_BUTTON_TYPE),
+    buy_button_custom_text: z.string().max(100).nullable().optional()
+  })
+  .superRefine((val, ctx) => {
+    const check = validateBuyButtonSelection(val.buy_button_type, val.buy_button_custom_text);
+    if (!check.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["buy_button_custom_text"],
+        message: check.error
+      });
+    }
+  });
 
 export const MAX_THUMBNAIL_BYTES = 5 * 1024 * 1024;
 export const THUMBNAIL_UUID_PATH_RE =
@@ -297,6 +315,19 @@ export function isMissingThumbnailColumnError(err) {
   const code = String(err?.code || "");
   const msg = String(err?.message || "");
   return (code === "PGRST204" || code === "42703") && /thumbnail_path/i.test(msg);
+}
+
+export function isMissingBuyButtonColumnError(err) {
+  const code = String(err?.code || "");
+  const msg = String(err?.message || "");
+  return (
+    (code === "PGRST204" || code === "42703") &&
+    /buy_button_type|buy_button_custom_text/i.test(msg)
+  );
+}
+
+export function isMissingOptionalProductColumnError(err) {
+  return isMissingThumbnailColumnError(err) || isMissingBuyButtonColumnError(err);
 }
 
 export function buildPublicThumbnailUrl(thumbnailPath, supabaseUrl) {

@@ -22,10 +22,12 @@ import { enforceRateLimit } from "./_lib/ratelimit.js";
 import { dispatchGa4OrderRefund } from "./_lib/ga4.js";
 import { requireAdminSession } from "./_lib/supabase.js";
 import {
+  adminProductInputSchema,
   buildPublicThumbnailUrl,
   detectImageMagicBytes,
   detectMagicBytes,
   formatZodError,
+  isMissingBuyButtonColumnError,
   isMissingThumbnailColumnError,
   MAX_THUMBNAIL_BYTES,
   THUMBNAIL_UUID_PATH_RE,
@@ -33,6 +35,7 @@ import {
   validateThumbnailMetadata,
   validateUploadMetadata
 } from "./_lib/validation.js";
+import { validateBuyButtonSelection } from "../public/assets/buy-buttons.js";
 
 const STORAGE_UUID_PATH_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(pdf|zip)$/;
 
@@ -325,6 +328,146 @@ export function createAdminHandler({
 
       // POST actions
       const body = await readJsonBody(req, 16384);
+
+      if (action === "save-product") {
+        const parsed = adminProductInputSchema.safeParse(body);
+        if (!parsed.success) {
+          throw new HttpError(400, formatZodError(parsed.error));
+        }
+        const input = parsed.data;
+        const btnCheck = validateBuyButtonSelection(
+          input.buy_button_type,
+          input.buy_button_custom_text
+        );
+        if (!btnCheck.valid) {
+          throw new HttpError(400, btnCheck.error);
+        }
+
+        const coreRecord = {
+          name: input.name,
+          slug: input.slug,
+          category: input.category,
+          label_text: input.label_text,
+          description: input.description,
+          price_paise: input.price_paise,
+          currency: "INR",
+          color: input.color,
+          text_color: input.text_color,
+          status: input.status,
+          sort_order: input.sort_order
+        };
+        const fullRecord = {
+          ...coreRecord,
+          buy_button_type: btnCheck.buyButtonType,
+          buy_button_custom_text: btnCheck.buyButtonCustomText
+        };
+
+        if (input.id) {
+          const { data: existingProd, error: fetchErr } = await supabase
+            .from("products")
+            .select("id, status, product_files(id)")
+            .eq("id", input.id)
+            .maybeSingle();
+          if (fetchErr) throw fetchErr;
+          if (!existingProd) {
+            throw new HttpError(404, "Product not found.");
+          }
+
+          const existingFiles = Array.isArray(existingProd.product_files)
+            ? existingProd.product_files
+            : existingProd.product_files
+            ? [existingProd.product_files]
+            : [];
+          const hasPendingFile = Boolean(body.has_pending_file);
+          if (input.status === "published" && existingFiles.length === 0 && !hasPendingFile) {
+            throw new HttpError(400, "Upload a PDF or ZIP file before publishing this product.");
+          }
+
+          const updatePayload =
+            existingProd.status === "archived" && input.status !== "archived"
+              ? { ...fullRecord, archived_at: null }
+              : fullRecord;
+
+          let { data: updatedProd, error: updErr } = await supabase
+            .from("products")
+            .update(updatePayload)
+            .eq("id", input.id)
+            .select("id, slug, status, buy_button_type, buy_button_custom_text")
+            .single();
+
+          if (updErr && isMissingBuyButtonColumnError(updErr)) {
+            if (btnCheck.buyButtonType !== "coffee") {
+              throw new HttpError(
+                409,
+                "Database buy-button migration (202612300002_buy_button_labels.sql) is required before saving custom buy button labels."
+              );
+            }
+            const fallbackUpdate =
+              existingProd.status === "archived" && input.status !== "archived"
+                ? { ...coreRecord, archived_at: null }
+                : coreRecord;
+            ({ data: updatedProd, error: updErr } = await supabase
+              .from("products")
+              .update(fallbackUpdate)
+              .eq("id", input.id)
+              .select("id, slug, status")
+              .single());
+          }
+          if (updErr) {
+            if (updErr.code === "23505") {
+              throw new HttpError(409, "A product with this URL slug already exists.");
+            }
+            throw updErr;
+          }
+
+          await writeAuditLog(supabase, user.id, "update_product", "product", input.id, {
+            slug: input.slug,
+            status: input.status,
+            buy_button_type: btnCheck.buyButtonType
+          });
+
+          return sendJson(res, 200, { ok: true, product: updatedProd });
+        }
+
+        const hasPendingFile = Boolean(body.has_pending_file);
+        if (input.status === "published" && !hasPendingFile) {
+          throw new HttpError(400, "Upload a PDF or ZIP file before publishing this product.");
+        }
+
+        let { data: insertedProd, error: insErr } = await supabase
+          .from("products")
+          .insert(fullRecord)
+          .select("id, slug, status, buy_button_type, buy_button_custom_text")
+          .single();
+
+        if (insErr && isMissingBuyButtonColumnError(insErr)) {
+          if (btnCheck.buyButtonType !== "coffee") {
+            throw new HttpError(
+              409,
+              "Database buy-button migration (202612300002_buy_button_labels.sql) is required before saving custom buy button labels."
+            );
+          }
+          ({ data: insertedProd, error: insErr } = await supabase
+            .from("products")
+            .insert(coreRecord)
+            .select("id, slug, status")
+            .single());
+        }
+        if (insErr) {
+          if (insErr.code === "23505") {
+            throw new HttpError(409, "A product with this URL slug already exists.");
+          }
+          throw insErr;
+        }
+
+        await writeAuditLog(supabase, user.id, "create_product", "product", insertedProd.id, {
+          slug: input.slug,
+          status: input.status,
+          buy_button_type: btnCheck.buyButtonType
+        });
+
+        return sendJson(res, 201, { ok: true, product: insertedProd });
+      }
 
       if (action === "prepare-upload") {
         const parsed = prepareUploadSchema.safeParse(body);
