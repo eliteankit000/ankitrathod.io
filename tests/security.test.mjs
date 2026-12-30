@@ -4658,3 +4658,53 @@ test("Configurable per-product buy button labels: shared config, server validati
   const mainCss = fs.readFileSync(path.join(root, "public/assets/main.css"), "utf8");
   assert.match(mainCss, /\.btn\{[^}]*max-width:100%[^}]*overflow-wrap:anywhere/);
 });
+
+test("Dark RGB hero redesign: exact copy order, single H1, smooth #packs link, pure-CSS timings, and reduced-motion safety", () => {
+  const root = process.cwd();
+  const indexHtml = fs.readFileSync(path.join(root, "index.html"), "utf8");
+  const mainCss = fs.readFileSync(path.join(root, "public/assets/main.css"), "utf8");
+
+  // Exactly one H1 with the required headline
+  const h1Matches = indexHtml.match(/<h1\b[^>]*>[\s\S]*?<\/h1>/g) || [];
+  assert.equal(h1Matches.length, 1);
+  assert.match(h1Matches[0], />Kab Tak Sirf Doosron Ke Business Dekhte Rahoge\?</);
+
+  // Exact hero strings appear in exact order inside #top and before .strip
+  const requiredInOrder = [
+    "Kab Tak Sirf Doosron Ke Business Dekhte Rahoge?",
+    "Ab Apna Business Shuru Karne Ki Baari Hai.",
+    "Sapna aapka hai. Practical idea, market ki samajh aur execution ki direction yahan milegi.",
+    '<span class="hero-step hero-step-1">Idea Chuno.</span> <span class="hero-step hero-step-2">Business Samjho.</span> <span class="hero-step hero-step-3">Kaam Shuru Karo.</span>',
+    'href="#packs">Business Ideas Dekho →</a>',
+    "Practical Business Ideas + Step-by-Step Execution Plan PDFs"
+  ];
+  let cursor = indexHtml.indexOf('<section class="hero-showcase" id="top"');
+  assert.ok(cursor > 0);
+  for (const snippet of requiredInOrder) {
+    const pos = indexHtml.indexOf(snippet, cursor);
+    assert.ok(pos > cursor, `Missing or out-of-order hero snippet: ${snippet}`);
+    cursor = pos + snippet.length;
+  }
+
+  // Must not hide hero behind JS-dependent .reveal
+  const heroBlock = indexHtml.slice(
+    indexHtml.indexOf('<section class="hero-showcase"'),
+    indexHtml.indexOf("</section>", indexHtml.indexOf('<section class="hero-showcase"'))
+  );
+  assert.doesNotMatch(heroBlock, /\breveal\b/);
+
+  // Navigation, #packs section, and products grid remain intact
+  assert.match(indexHtml, /<nav id="nav"/);
+  assert.match(indexHtml, /<section id="packs">/);
+  assert.match(indexHtml, /id="products"/);
+
+  // CSS rules: smooth scroll, 7s RGB cycle, <= 1.5s stagger, dark button fill + moving border, reduced-motion static overrides
+  assert.match(mainCss, /scroll-behavior:\s*smooth/);
+  assert.match(mainCss, /\.hero-title\{[^}]*7s linear infinite/);
+  assert.match(mainCss, /\.hero-cta\{[^}]*heroBorderFlow 7s linear infinite/);
+  assert.match(mainCss, /heroStepPink \.34s ease-out 1\.06s backwards/);
+  assert.match(
+    mainCss,
+    /@media\(prefers-reduced-motion:reduce\)\{[^\r\n]*\.hero-enter,\.hero-title,\.hero-step,\.hero-cta\{animation:none!important\}/
+  );
+});
