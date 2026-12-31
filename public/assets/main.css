@@ -4,7 +4,8 @@
 html{scroll-behavior:smooth;scroll-padding-top:80px}
 body{background:var(--bg);color:var(--ink);font:400 17px/1.65 var(--sans);-webkit-font-smoothing:antialiased}
 a{color:inherit}
-:focus-visible{outline:2px solid var(--gold);outline-offset:3px}
+:focus-visible{outline:2px solid #8C6F42;outline-offset:3px}
+.dark :focus-visible,footer :focus-visible,.hero-showcase :focus-visible{outline-color:var(--gold)}
 .skip{position:absolute;left:-999px}.skip:focus{left:16px;top:16px;z-index:50;background:var(--ink);color:var(--bg);padding:12px}
 .wrap{width:min(1160px,100% - 80px);margin:0 auto}
 h1,h2,h3{font-family:var(--serif);font-weight:500;line-height:1.12;letter-spacing:-.012em;text-wrap:balance}
