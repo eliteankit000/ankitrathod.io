@@ -267,14 +267,37 @@ export function createDownloadHandler({
 
         if (error) throw error;
         const rowMap = new Map((rows || []).map((r) => [r.id, r]));
+        const matchingRows = cookieEntries
+          .map((entry) => rowMap.get(entry.entitlementId))
+          .filter((row, idx) => row && row.product_id === cookieEntries[idx].productId);
+
+        const orderIds = Array.from(new Set(matchingRows.map((r) => r.order_id).filter(Boolean)));
+        const productIds = Array.from(new Set(matchingRows.map((r) => r.product_id).filter(Boolean)));
+
+        const [ordersRes, productsRes] = await Promise.all([
+          orderIds.length > 0
+            ? supabase
+                .from("orders")
+                .select("id, product_id, email, status, paid_at, created_at, cashfree_order_id, cashfree_payment_id")
+                .in("id", orderIds)
+            : Promise.resolve({ data: [], error: null }),
+          productIds.length > 0
+            ? supabase
+                .from("products")
+                .select("id, slug, name, status")
+                .in("id", productIds)
+            : Promise.resolve({ data: [], error: null })
+        ]);
+
+        const orderMap = new Map((ordersRes.data || []).map((o) => [o.id, o]));
+        const productMap = new Map((productsRes.data || []).map((p) => [p.id, p]));
         const entitlements = [];
 
-        for (const entry of cookieEntries) {
-          const row = rowMap.get(entry.entitlementId);
-          if (!row || row.product_id !== entry.productId) continue;
-          const ctx = await loadEntitlementContext(supabase, row);
-          if (!ctx?.order || ctx.order.status === "created" || ctx.order.status === "failed") continue;
-          const summary = formatSafeEntitlementSummary(ctx, currentMs);
+        for (const row of matchingRows) {
+          const order = orderMap.get(row.order_id) || null;
+          if (!order || order.status === "created" || order.status === "failed") continue;
+          const product = productMap.get(row.product_id) || null;
+          const summary = formatSafeEntitlementSummary({ entitlement: row, order, product }, currentMs);
           if (summary.entitlement_status === "expired" && row.entitlement_status !== "expired") {
             await markEntitlementExpiredBestEffort(supabase, row.id);
           }
