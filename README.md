@@ -85,6 +85,7 @@ Configure all of these in **Vercel → Project Settings → Environment Variable
 | `SMTP_USER` | **Server-only Secret** | Your Gmail address |
 | `SMTP_PASS` | **Server-only Secret** | Google App Password |
 | `IP_HASH_SECRET` | **Server-only Secret** | Random 64-char hex string (`openssl rand -hex 32`) for hashing download log IPs |
+| `CUSTOMER_ACCESS_SECRET` | **Server-only Secret** | Separate random 64-char hex string (`openssl rand -hex 32`) for signing customer access/checkout cookies |
 | `SITE_URL` | Server | Canonical origin (e.g. `https://ankitrathod.in`) |
 | `ALLOWED_ORIGINS` | Server | Comma-separated allowed CORS origins (e.g. `https://ankitrathod.in`) |
 | `DOWNLOAD_EXPIRY_DAYS` | Server | Default `7` |
@@ -159,6 +160,11 @@ In `/admin`, upload the PDF for **The Productized Freelancer** (already seeded a
 2. Generate `ADMIN_GATE_SECRET` (`openssl rand -hex 32`) and `ADMIN_GATE_RECOVERY_KEY` (`openssl rand -hex 24`) and add them to Vercel Environment Variables.
 3. Ensure `EMAIL_PROVIDER=gmail`, `EMAIL_FROM`, `SMTP_HOST=smtp.gmail.com`, `SMTP_PORT=465`, `SMTP_SECURE=true`, `SMTP_USER`, and `SMTP_PASS` (Google App Password) are configured so one-time access codes can be sent (or use `ADMIN_GATE_RECOVERY_KEY` if needed).
 4. Optional: If proxying your custom domain through Cloudflare Access, set `ADMIN_GATE_MODE=cloudflare` (or `cloudflare+otp`), `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD`, and `TRUST_CLOUDFLARE_PROXY=true`. Direct `*.vercel.app` bypass attempts without the signed Cloudflare JWT are automatically rejected with HTTP `403`.
+5. Keep `UPSTASH_REDIS_REST_URL` and `UPSTASH_REDIS_REST_TOKEN` configured in Production so `/api/admin-gate` rate limiting and OTP replay protection remain distributed (otherwise `/api/admin-gate` fails closed with HTTP `503`). If Upstash ever fell back to Postgres, you can periodically prune expired OTP nonces from `webhook_events`:
+```sql
+delete from public.webhook_events
+where type = 'admin_gate_otp' and created_at < now() - interval '1 day';
+```
 
 ---
 
