@@ -25,6 +25,8 @@ const ROUTE_LIMITS = {
   "admin-gate-verify": { limit: 5, window: "15 m", windowMs: 15 * 60 * 1000 }
 };
 
+const FAIL_CLOSED_IN_PROD = new Set(["admin-gate-request", "admin-gate-verify"]);
+
 const memoryBuckets = new Map();
 const limitersCache = new Map();
 let warnedMissingRedis = false;
@@ -73,6 +75,7 @@ function getUpstashLimiter(routeName, env) {
 
 async function consumeRateLimit(routeName, identifier, env) {
   const spec = ROUTE_LIMITS[routeName] || ROUTE_LIMITS.products;
+  const failClosed = env.nodeEnv === "production" && FAIL_CLOSED_IN_PROD.has(routeName);
   if (env.upstashUrl && env.upstashToken) {
     try {
       const limiter = getUpstashLimiter(routeName, env);
@@ -86,9 +89,18 @@ async function consumeRateLimit(routeName, identifier, env) {
         retryAfterSec
       };
     } catch (err) {
+      if (failClosed) {
+        console.error("[ratelimit] Upstash error on fail-closed route:", routeName, err?.message || "Unknown");
+        return { allowed: false, unavailable: true, remaining: 0, retryAfterSec: 60 };
+      }
       console.error("[ratelimit] Upstash error, falling back to memory:", err?.message || "Unknown");
       return checkMemoryRateLimit(`${routeName}:${identifier}`, spec.limit, spec.windowMs);
     }
+  }
+
+  if (failClosed) {
+    console.error("[ratelimit] UPSTASH_REDIS_REST_URL/TOKEN unset on fail-closed route:", routeName);
+    return { allowed: false, unavailable: true, remaining: 0, retryAfterSec: 60 };
   }
 
   if (env.nodeEnv === "production" && !warnedMissingRedis) {
@@ -103,6 +115,13 @@ export async function enforceRateLimit(req, res, routeName, extraKey = "") {
   const ipHash = hashIp(getClientIp(req, env), env.ipHashSecret);
   const identifier = extraKey ? `${ipHash}:${extraKey}` : ipHash;
   const result = await consumeRateLimit(routeName, identifier, env);
+
+  if (result.unavailable) {
+    logSecurityEvent("rate_limit_unavailable", { routeName });
+    res.setHeader("Retry-After", String(result.retryAfterSec));
+    sendError(res, 503, "Security rate limiter is temporarily unavailable. Please try again shortly.");
+    return false;
+  }
 
   res.setHeader("X-RateLimit-Remaining", String(result.remaining));
   if (!result.allowed) {
