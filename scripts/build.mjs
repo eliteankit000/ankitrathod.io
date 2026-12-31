@@ -34,8 +34,11 @@ function copyRecursive(src, dest) {
 fs.rmSync(distDir, { recursive: true, force: true });
 fs.mkdirSync(distDir, { recursive: true });
 
+const DEFAULT_SITE_URL = "https://ankitrathodio.us.ci";
 const rawSiteUrl = (process.env.SITE_URL || "").trim().replace(/\/+$/, "");
-const siteUrl = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(rawSiteUrl) ? rawSiteUrl : "";
+const siteUrl = /^https?:\/\/[A-Za-z0-9.-]+(?::\d+)?$/.test(rawSiteUrl)
+  ? rawSiteUrl
+  : DEFAULT_SITE_URL;
 
 for (const file of ROOT_HTML_AND_SEO_FILES) {
   const srcPath = path.join(root, file);
@@ -47,7 +50,8 @@ for (const file of ROOT_HTML_AND_SEO_FILES) {
     let html = fs.readFileSync(srcPath, "utf8");
     html = html
       .replace('<link rel="canonical" href="/">', `<link rel="canonical" href="${siteUrl}/">`)
-      .replace('<meta property="og:image" content="/assets/og-card.svg">', `<meta property="og:url" content="${siteUrl}/">\n<meta property="og:image" content="${siteUrl}/assets/og-card.svg">`);
+      .replace('<meta property="og:image" content="/assets/og-card.png">', `<meta property="og:url" content="${siteUrl}/">\n<meta property="og:image" content="${siteUrl}/assets/og-card.png">`)
+      .replace('<meta name="twitter:image" content="/assets/og-card.png">', `<meta name="twitter:image" content="${siteUrl}/assets/og-card.png">`);
     fs.writeFileSync(destPath, html, "utf8");
   } else if (siteUrl && file === "sitemap.xml") {
     let xml = fs.readFileSync(srcPath, "utf8");
