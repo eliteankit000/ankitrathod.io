@@ -249,8 +249,24 @@ export function createAdminHandler({
       const action = String(extractAction(req)).trim();
 
       if (req.method === "GET") {
+        const parsePagination = (defaultLimit, maxLimit) => {
+          const rawPage = Number.parseInt(String(extractQueryParam(req, "page") || "1"), 10);
+          const rawLimit = Number.parseInt(
+            String(extractQueryParam(req, "limit") || defaultLimit),
+            10
+          );
+          const page = Number.isFinite(rawPage) && rawPage > 0 ? rawPage : 1;
+          const limit =
+            Number.isFinite(rawLimit) && rawLimit > 0
+              ? Math.min(rawLimit, maxLimit)
+              : defaultLimit;
+          const from = (page - 1) * limit;
+          const to = from + limit - 1;
+          return { page, limit, from, to };
+        };
+
         if (action === "summary") {
-          const [ordersRes, subsRes, logsRes, productsRes] = await Promise.all([
+          const [ordersRes, allPaidRes, subsRes, logsRes, productsRes] = await Promise.all([
             supabase
               .from("orders")
               .select(
@@ -258,6 +274,10 @@ export function createAdminHandler({
               )
               .order("created_at", { ascending: false })
               .limit(100),
+            supabase
+              .from("orders")
+              .select("amount_paise", { count: "exact" })
+              .eq("status", "paid"),
             supabase.from("subscribers").select("id", { count: "exact", head: true }).is("unsubscribed_at", null),
             supabase.from("download_logs").select("id", { count: "exact", head: true }),
             supabase.from("products").select("id, status", { count: "exact" })
@@ -265,12 +285,18 @@ export function createAdminHandler({
 
           if (ordersRes.error) throw ordersRes.error;
           const orders = ordersRes.data || [];
-          const paidOrders = orders.filter((o) => o.status === "paid");
-          const paidRevenuePaise = paidOrders.reduce((sum, o) => sum + Number(o.amount_paise || 0), 0);
+          const hasAllPaid = !allPaidRes.error && Array.isArray(allPaidRes.data);
+          const paidRows = hasAllPaid
+            ? allPaidRes.data
+            : orders.filter((o) => o.status === "paid");
+          const paidRevenuePaise = paidRows.reduce((sum, o) => sum + Number(o.amount_paise || 0), 0);
+          const totalPaidOrders = hasAllPaid && Number.isFinite(allPaidRes.count)
+            ? allPaidRes.count
+            : paidRows.length;
 
           return sendJson(res, 200, {
             stats: {
-              total_paid_orders: paidOrders.length,
+              total_paid_orders: totalPaidOrders,
               total_revenue_paise: paidRevenuePaise,
               active_subscribers: subsRes.count || 0,
               total_downloads: logsRes.count || 0,
@@ -281,14 +307,15 @@ export function createAdminHandler({
         }
 
         if (action === "orders") {
+          const { page, limit, from, to } = parsePagination(100, 200);
           const q = String(extractQueryParam(req, "q") || "").trim().toLowerCase().slice(0, 120);
           let query = supabase
             .from("orders")
             .select(
-              "id, product_id, email, cashfree_order_id, cashfree_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)"
+              "id, product_id, email, cashfree_order_id, cashfree_payment_id, amount_paise, currency, status, created_at, paid_at, products(name, slug), entitlements(id, expires_at, max_downloads, download_count, revoked)",
+              { count: "exact" }
             )
-            .order("created_at", { ascending: false })
-            .limit(100);
+            .order("created_at", { ascending: false });
 
           if (q) {
             const safePattern = q.replace(/[%_,()]/g, "");
@@ -297,29 +324,43 @@ export function createAdminHandler({
             }
           }
 
-          const { data, error } = await query;
+          query = typeof query.range === "function" ? query.range(from, to) : query.limit(limit);
+          const { data, error, count } = await query;
           if (error) throw error;
-          return sendJson(res, 200, { orders: data || [] });
+          return sendJson(res, 200, {
+            orders: data || [],
+            pagination: { page, limit, total: Number.isFinite(count) ? count : (data || []).length }
+          });
         }
 
         if (action === "subscribers") {
-          const { data, error } = await supabase
+          const { page, limit, from, to } = parsePagination(1000, 2000);
+          let query = supabase
             .from("subscribers")
-            .select("id, email, consented_at, source, unsubscribed_at")
-            .order("consented_at", { ascending: false })
-            .limit(1000);
+            .select("id, email, consented_at, source, unsubscribed_at", { count: "exact" })
+            .order("consented_at", { ascending: false });
+          query = typeof query.range === "function" ? query.range(from, to) : query.limit(limit);
+          const { data, error, count } = await query;
           if (error) throw error;
-          return sendJson(res, 200, { subscribers: data || [] });
+          return sendJson(res, 200, {
+            subscribers: data || [],
+            pagination: { page, limit, total: Number.isFinite(count) ? count : (data || []).length }
+          });
         }
 
         if (action === "audit-log") {
-          const { data, error } = await supabase
+          const { page, limit, from, to } = parsePagination(100, 200);
+          let query = supabase
             .from("audit_log")
-            .select("id, actor, action, entity, entity_id, metadata, created_at")
-            .order("created_at", { ascending: false })
-            .limit(100);
+            .select("id, actor, action, entity, entity_id, metadata, created_at", { count: "exact" })
+            .order("created_at", { ascending: false });
+          query = typeof query.range === "function" ? query.range(from, to) : query.limit(limit);
+          const { data, error, count } = await query;
           if (error) throw error;
-          return sendJson(res, 200, { entries: data || [] });
+          return sendJson(res, 200, {
+            entries: data || [],
+            pagination: { page, limit, total: Number.isFinite(count) ? count : (data || []).length }
+          });
         }
 
         logSecurityEvent("admin_unknown_action", { action });
