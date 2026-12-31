@@ -55,7 +55,7 @@ function sendHtmlNotice(res, statusCode, label, title, message) {
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow">
 <title>${title} — Ankit Rathod</title>
-<link rel="stylesheet" href="/assets/main.css">
+<link rel="stylesheet" href="/assets/main.css?v=12">
 </head>
 <body>
 <main class="wrap page-shell">
